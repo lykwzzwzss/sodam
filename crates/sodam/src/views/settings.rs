@@ -3,6 +3,7 @@
 use gpui::prelude::*;
 use gpui::{canvas, div, px, AnyElement, ClickEvent, Context, DragMoveEvent, MouseButton};
 use sodam_core::config::{Settings, LYRICS_FONT_SIZE, LYRICS_FONT_WEIGHT};
+use sodam_core::EqPreset;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -32,6 +33,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let lyrics_continuous_sweep = root.settings.lyrics_continuous_sweep;
     let lyrics_translation = root.settings.lyrics_translation;
     let loudness_equalization = root.settings.loudness_equalization;
+    let eq_preset = root.settings.eq_preset;
     let taskbar_player = root.settings.taskbar_player;
     let detailed_logs = root.settings.detailed_logs;
     let active_section = root.settings_active_section;
@@ -246,33 +248,178 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     );
 
     // 3. 播放与音频
-    let mut playback_rows = vec![setting_row(
-        root.tr("响度均衡"),
-        root.tr("自动平衡不同歌曲的播放音量。"),
-        toggle_switch(
-            "settings-loudness-eq",
-            loudness_equalization,
+    let custom_eq = root.settings.custom_eq.clone();
+    let eq_desc = match eq_preset {
+        EqPreset::Off => root
+            .tr("针对特定耳机优化频响曲线，支持导入 AutoEQ .txt 实时无爆音切换")
+            .to_string(),
+        EqPreset::MoondropOldFashionedMild => root
+            .tr("水月雨 Old Fashioned 温和日常：适度补足低频与 4.5 kHz 细节（Preamp -6 dB）")
+            .to_string(),
+        EqPreset::MoondropOldFashionedHarman => root
+            .tr("水月雨 Old Fashioned Harman 校正：基于 oratory1990 实测 10 段 PEQ（Preamp -14.5 dB）")
+            .to_string(),
+        EqPreset::Custom => match custom_eq.as_ref() {
+            Some(profile) => root.localized(
+                "自定义预设：{}（{} 段，Preamp {} dB）",
+                &[
+                    profile.name.clone(),
+                    profile.bands.len().to_string(),
+                    format!("{:.1}", profile.preamp_db),
+                ],
+            ),
+            None => root.tr("尚未导入自定义 AutoEQ 预设").to_string(),
+        },
+    };
+    let mut eq_controls = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(theme::space::XS))
+        .child(choice_pill(
+            "eq-off",
+            root.tr("关闭"),
+            eq_preset == EqPreset::Off,
             cx,
             |root, cx| {
-                let enabled = !root.settings.loudness_equalization;
-                root.settings.loudness_equalization = enabled;
-                root.engine.set_loudness_equalization(enabled);
-                if enabled {
-                    if let Some(library) = root.local_library.as_ref() {
-                        if let Some(all) = library.playlists.first() {
-                            let items = all
-                                .tracks
-                                .iter()
-                                .map(|t| (format!("local:{}", t.path.display()), t.path.clone()))
-                                .collect();
-                            root.engine.loudness().enqueue_missing(items);
+                set_eq_preset(root, EqPreset::Off, cx);
+            },
+        ))
+        .child(choice_pill(
+            "eq-old-fashioned-mild",
+            root.tr("Old Fashioned · 温和"),
+            eq_preset == EqPreset::MoondropOldFashionedMild,
+            cx,
+            |root, cx| {
+                set_eq_preset(root, EqPreset::MoondropOldFashionedMild, cx);
+            },
+        ))
+        .child(choice_pill(
+            "eq-old-fashioned-harman",
+            root.tr("Old Fashioned · Harman"),
+            eq_preset == EqPreset::MoondropOldFashionedHarman,
+            cx,
+            |root, cx| {
+                set_eq_preset(root, EqPreset::MoondropOldFashionedHarman, cx);
+            },
+        ));
+    if let Some(profile) = custom_eq.as_ref() {
+        eq_controls = eq_controls.child(choice_pill(
+            "eq-custom",
+            &profile.name,
+            eq_preset == EqPreset::Custom,
+            cx,
+            |root, cx| {
+                set_eq_preset(root, EqPreset::Custom, cx);
+            },
+        ));
+    }
+    eq_controls = eq_controls.child(action_button(
+        "eq-import-autoeq",
+        root.tr("导入 AutoEQ"),
+        cx,
+        |root, _window, cx| {
+            root.import_autoeq_file(cx);
+        },
+    ));
+
+    let selected_output = root
+        .settings
+        .audio_output_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let output_desc = match selected_output.as_deref() {
+        Some(name) => root.localized(
+            "当前已锁定输出设备：{}（切换立即生效）",
+            &[name.to_string()],
+        ),
+        None => root
+            .tr("自动跟随系统默认输出设备，插拔耳机/小尾巴时无缝续播")
+            .to_string(),
+    };
+    let mut output_controls = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(theme::space::XS))
+        .child(choice_pill(
+            "audio-out-default",
+            root.tr("跟随系统默认"),
+            selected_output.is_none(),
+            cx,
+            |root, cx| {
+                set_output_device(root, None, cx);
+            },
+        ));
+    for (idx, device_name) in root.audio_output_devices.iter().enumerate() {
+        let is_selected = selected_output.as_deref() == Some(device_name.as_str());
+        let name_for_click = device_name.clone();
+        output_controls = output_controls.child(choice_pill_owned(
+            format!("audio-out-{idx}"),
+            device_name,
+            is_selected,
+            cx,
+            move |root, cx| {
+                set_output_device(root, Some(name_for_click.clone()), cx);
+            },
+        ));
+    }
+    output_controls = output_controls.child(action_button(
+        "audio-out-refresh",
+        root.tr("刷新设备"),
+        cx,
+        |root, _window, cx| {
+            root.refresh_output_devices(cx);
+        },
+    ));
+
+    let mut playback_rows = vec![
+        setting_row(
+            root.tr("响度均衡"),
+            root.tr("自动平衡不同歌曲的播放音量。"),
+            toggle_switch(
+                "settings-loudness-eq",
+                loudness_equalization,
+                cx,
+                |root, cx| {
+                    let enabled = !root.settings.loudness_equalization;
+                    root.settings.loudness_equalization = enabled;
+                    root.engine.set_loudness_equalization(enabled);
+                    if enabled {
+                        if let Some(library) = root.local_library.as_ref() {
+                            if let Some(all) = library.playlists.first() {
+                                let items = all
+                                    .tracks
+                                    .iter()
+                                    .map(|t| {
+                                        (format!("local:{}", t.path.display()), t.path.clone())
+                                    })
+                                    .collect();
+                                root.engine.loudness().enqueue_missing(items);
+                            }
                         }
                     }
-                }
-                save_settings(root, cx);
-            },
+                    save_settings(root, cx);
+                },
+            ),
         ),
-    )];
+        setting_row(
+            root.tr("耳机均衡器 (PEQ)"),
+            &eq_desc,
+            eq_controls.into_any_element(),
+        ),
+        setting_row(
+            root.tr("音频输出设备"),
+            &output_desc,
+            output_controls.into_any_element(),
+        ),
+    ];
     if cfg!(target_os = "windows") {
         playback_rows.push(setting_row(
             root.tr("任务栏快捷播控"),
@@ -738,6 +885,81 @@ fn set_language(root: &mut Root, key: &str, cx: &mut Context<Root>) {
         }
         Some(language) => language,
     };
+    save_settings(root, cx);
+}
+
+fn choice_pill_owned(
+    id: String,
+    label: &str,
+    selected: bool,
+    cx: &mut Context<Root>,
+    on_click: impl Fn(&mut Root, &mut Context<Root>) + 'static,
+) -> AnyElement {
+    let (selected_bg, selected_text) = theme::selected_choice();
+    div()
+        .id(gpui::ElementId::Name(id.into()))
+        .max_w(px(220.0))
+        .truncate()
+        .px(px(theme::space::MD))
+        .py(px(6.0))
+        .rounded(px(theme::radius::PILL))
+        .bg(if selected {
+            selected_bg
+        } else {
+            theme::surface_hover()
+        })
+        .border_1()
+        .border_color(if selected {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .text_size(theme::Text::Small.size())
+        .font_weight(if selected {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if selected {
+            selected_text
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .active(|style| style.layer_scale(0.96))
+        .when(!selected, |this| {
+            this.hover(|style| {
+                style
+                    .bg(theme::surface_selected())
+                    .text_color(theme::text())
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
+            on_click(root, cx);
+        }))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn set_eq_preset(root: &mut Root, preset: EqPreset, cx: &mut Context<Root>) {
+    if root.settings.eq_preset == preset {
+        return;
+    }
+    root.settings.eq_preset = preset;
+    root.engine.set_eq_config(sodam_core::EqConfig {
+        preset,
+        custom: root.settings.custom_eq.clone(),
+    });
+    save_settings(root, cx);
+}
+
+fn set_output_device(root: &mut Root, device: Option<String>, cx: &mut Context<Root>) {
+    if root.settings.audio_output_device == device {
+        return;
+    }
+    root.settings.audio_output_device = device.clone();
+    root.engine.set_output_device(device);
     save_settings(root, cx);
 }
 

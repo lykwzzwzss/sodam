@@ -235,6 +235,77 @@ fn scan_direct_tracks(dir: &Path) -> Option<Vec<LocalTrack>> {
     Some(tracks)
 }
 
+/// 计算本地音乐目录的轻量指纹：遍历根目录与直接子目录里的音频文件及 `.lrc`/`.ttml` 歌词，
+/// 仅读取文件名、大小与修改时间（不打开文件内容），用于后台低频检测目录变更。
+pub fn library_fingerprint(root: &Path) -> Option<u64> {
+    fn collect_dir(dir: &Path, prefix: &str, records: &mut Vec<(String, u64, u128)>) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || !(is_audio_path(&path) || is_lyric_path(&path)) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            records.push((format!("{prefix}/{name}"), meta.len(), mtime));
+        }
+    }
+
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut records: Vec<(String, u64, u128)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if meta.is_dir() {
+            // 记录子目录本身，空歌单增删也能被感知。
+            records.push((format!("dir:{name}"), 0, 0));
+            collect_dir(&path, &name, &mut records);
+        } else if meta.is_file() && (is_audio_path(&path) || is_lyric_path(&path)) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            records.push((name, meta.len(), mtime));
+        }
+    }
+
+    records.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (name, len, mtime) in records {
+        mix(&mut hash, name.as_bytes());
+        mix(&mut hash, &len.to_le_bytes());
+        mix(&mut hash, &mtime.to_le_bytes());
+    }
+    Some(hash)
+}
+
+/// 扩展名是否为外部歌词文件（`.lrc` / `.ttml`）。
+fn is_lyric_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lrc") || ext.eq_ignore_ascii_case("ttml"))
+}
+
 /// 扩展名是否在白名单里（大小写不敏感；Windows 上 `MP3` 很常见）。
 fn is_audio_path(path: &Path) -> bool {
     path.extension()

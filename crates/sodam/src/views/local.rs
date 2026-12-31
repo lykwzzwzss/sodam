@@ -163,6 +163,19 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                                     }
                                 });
                             })
+                            .on_mouse_down(gpui::MouseButton::Right, {
+                                let menu_entity = entity.clone();
+                                let item = track.to_item();
+                                let track_path = track.path.clone();
+                                move |event: &gpui::MouseDownEvent, _window, cx: &mut gpui::App| {
+                                    cx.stop_propagation();
+                                    let item = item.clone();
+                                    let track_path = track_path.clone();
+                                    menu_entity.update(cx, |root, cx| {
+                                        root.open_track_menu(item, track_path, event.position, cx);
+                                    });
+                                }
+                            })
                             .on_click(move |_event: &ClickEvent, _window, cx: &mut gpui::App| {
                                 entity.update(cx, |root, cx| {
                                     root.play_search_track(index, cx);
@@ -533,6 +546,7 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                         .map(|index| {
                             let entity = entity.clone();
                             let hover_entity = entity.clone();
+                            let hover_entity_for_menu = entity.clone();
                             let track = &list_library.playlists[playlist_index].tracks[index];
                             let path_key = track.path.to_string_lossy().to_string();
                             // 正在播放的行：序号位置在数字和音符之间交叉淡化，
@@ -591,6 +605,26 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                                         });
                                     },
                                 )
+                                .on_mouse_down(gpui::MouseButton::Right, {
+                                    let menu_entity = hover_entity_for_menu;
+                                    let item = track.to_item();
+                                    let track_path = track.path.clone();
+                                    move |event: &gpui::MouseDownEvent,
+                                          _window,
+                                          cx: &mut gpui::App| {
+                                        cx.stop_propagation();
+                                        let item = item.clone();
+                                        let track_path = track_path.clone();
+                                        menu_entity.update(cx, |root, cx| {
+                                            root.open_track_menu(
+                                                item,
+                                                track_path,
+                                                event.position,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
                                 .child(
                                     div()
                                         .relative()

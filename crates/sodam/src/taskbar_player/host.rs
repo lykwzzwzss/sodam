@@ -18,7 +18,10 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, ERROR_SUCCESS, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -29,10 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     RegisterWindowMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GWL_EXSTYLE,
-    GW_HWNDPREV, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNA, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE, WM_MOUSEACTIVATE,
-    WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDPREV, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE,
+    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_SETTINGCHANGE, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+    WS_EX_NOACTIVATE, WS_POPUP, WS_THICKFRAME,
 };
 
 use super::geometry;
@@ -45,8 +49,9 @@ use sodam_core::log_outlet::{log_event, LogLevel, LogTopic};
 const SUBCLASS_ID: usize = 0x5344_4D50;
 /// 信息区固定 10 个字宽，空间不够就隐藏，不再压缩布局。
 const BAR_MIN_WIDTH: f32 = BAR_WIDTH;
-/// 与任务栏上下边缘的留白（逻辑像素）。
-const BAR_INSET: f32 = 4.0;
+/// 与任务栏上下边缘的留白（逻辑像素）：去掉 DWM 边框和非客户区后仅留 1px，
+/// 在 48px 标准任务栏里获得 46px 可用高度，让封面与按钮更舒展大气。
+const BAR_INSET: f32 = 1.0;
 /// 与托盘（含「显示隐藏的图标」这类展开键）保持的间距，逻辑像素。
 const TRAY_MARGIN: f32 = 34.0;
 /// 托盘区控件已被 UIA 读到时用的小边距（真实边界已知）。
@@ -57,8 +62,8 @@ const CHEVRON_ZONE: f32 = 64.0;
 const PROBE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 /// 淡出后再隐藏窗口的等待（略大于视图的 250ms 淡出）。
 const FADE_OUT: std::time::Duration = std::time::Duration::from_millis(280);
-/// 兜底重探周期。
-const PROBE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
+/// 兜底重探周期：平时已由任务栏 WinEvent 实时驱动，兜底拉长到 15s 降低 UIA 开销。
+const PROBE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(15);
 const SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 /// 探测线程异常退出（结果永远不回）时，别让 `probe_pending` 把后续探测锁死。
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -452,6 +457,14 @@ fn attach(hwnd_ptr: *mut c_void, plan: Plan) {
     TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
 
     unsafe {
+        // 剥离 GPUI 默认附带的 WS_CAPTION / 边框样式，改为纯 WS_POPUP：
+        // 否则非客户区会吞掉约 15×8 逻辑像素并带出系统边框/阴影，导致右侧和底部被裁剪。
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let frame_mask = (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
+        let clean_style = (style & !frame_mask) | WS_POPUP.0 as isize;
+        SetLastError(ERROR_SUCCESS);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style);
+
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let ex = WINDOW_EX_STYLE((ex | WS_EX_NOACTIVATE.0 as isize) as u32);
         SetLastError(ERROR_SUCCESS);
@@ -479,6 +492,33 @@ fn attach(hwnd_ptr: *mut c_void, plan: Plan) {
             );
         }
 
+        // 去掉 Windows 11 DWM 默认给 PopUp 窗口加的 1px 灰色描边与系统圆角，
+        // 让播放条真正无边框地融进任务栏（而不是浮着一个小方框）。
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let border_none = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&border_none).cast(),
+            std::mem::size_of_val(&border_none) as u32,
+        );
+
+        // 先挂子类过程（含 WM_NCCALCSIZE 归零），再带 SWP_FRAMECHANGED 应用位置与尺寸，
+        // 保证窗口外框与客户区完全一致（0 非客户区损失）。
+        if !SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0).as_bool() {
+            log_event(
+                LogLevel::Warn,
+                LogTopic::App,
+                "taskbar_subclass_failed",
+                &[],
+            );
+        }
         if let Err(error) = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -486,21 +526,13 @@ fn attach(hwnd_ptr: *mut c_void, plan: Plan) {
             plan.bar.top,
             plan.bar.width(),
             plan.bar.height(),
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
         ) {
             log_event(
                 LogLevel::Warn,
                 LogTopic::App,
                 "taskbar_position_failed",
                 &[("detail", &error.to_string())],
-            );
-        }
-        if !SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0).as_bool() {
-            log_event(
-                LogLevel::Warn,
-                LogTopic::App,
-                "taskbar_subclass_failed",
-                &[],
             );
         }
     }
@@ -589,15 +621,18 @@ fn sync(cx: &mut App, epoch: u64) -> bool {
             host.dirty_since = Some(std::time::Instant::now());
             log_event(LogLevel::Warn, LogTopic::App, "taskbar_probe_timeout", &[]);
         }
-        let events_changed = foreground_events != host.last_foreground_events
-            || taskbar_events != host.last_taskbar_events;
-        if events_changed {
+        let taskbar_events_changed = taskbar_events != host.last_taskbar_events;
+        if foreground_events != host.last_foreground_events {
             host.last_foreground_events = foreground_events;
+        }
+        if taskbar_events_changed {
             host.last_taskbar_events = taskbar_events;
         }
         let taskbar_rect = window_rect(host.taskbar);
         let rect_changed = taskbar_rect != Some(host.taskbar_rect);
-        if events_changed || rect_changed || host.last_probe.elapsed() >= PROBE_FALLBACK {
+        // 只有任务栏自身布局事件、任务栏矩形变化或兜底到期才重扫 UIA；
+        // 普通应用切换前台（foreground_events）只走下面的全屏/Z序检查，不触发无谓的 UIA 扫描。
+        if taskbar_events_changed || rect_changed || host.last_probe.elapsed() >= PROBE_FALLBACK {
             let now = std::time::Instant::now();
             host.dirty_since.get_or_insert(now);
         }
@@ -1074,6 +1109,10 @@ unsafe extern "system" fn subclass(
                 windows::Win32::UI::Shell::RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID);
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
+    }
+    // 去掉全部非客户区：保证客户区严格等于窗口外框，内容不被右侧/底部裁剪。
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        return LRESULT(0);
     }
     // 点击不激活窗口：鼠标消息照常送到控件，但不抢前台。
     if msg == WM_MOUSEACTIVATE {

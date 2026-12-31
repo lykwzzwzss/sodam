@@ -12,7 +12,7 @@
 //! 自动迁到新的默认节点，因此探测天然不触发 —— 行为与修复前一致。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -98,6 +98,144 @@ enum Command {
         seconds: f64,
         track_id: String,
     },
+    /// 切换指定输出设备（`None` = 自动跟随系统默认设备）。
+    SetOutputDevice(Option<String>),
+}
+
+/// 暂停/恢复淡入淡出时长（ms）。
+const PAUSE_FADE_MS: u32 = 150;
+/// 切歌与 Seek 淡入时长（ms）。
+const TRACK_FADE_IN_MS: u32 = 80;
+
+const FADE_STEADY: u8 = 0;
+const FADE_IN: u8 = 1;
+const FADE_OUT_TO_PAUSE: u8 = 2;
+
+/// 跨线程无锁淡入淡出控制器。
+struct FadeControl {
+    mode: AtomicU8,
+    duration_ms: AtomicU32,
+    fade_out_done: AtomicBool,
+}
+
+impl FadeControl {
+    fn new(initial_mode: u8, duration_ms: u32) -> Arc<Self> {
+        Arc::new(Self {
+            mode: AtomicU8::new(initial_mode),
+            duration_ms: AtomicU32::new(duration_ms.max(1)),
+            fade_out_done: AtomicBool::new(false),
+        })
+    }
+
+    fn start_fade_in(&self, duration_ms: u32) {
+        self.duration_ms
+            .store(duration_ms.max(1), Ordering::Relaxed);
+        self.fade_out_done.store(false, Ordering::Release);
+        self.mode.store(FADE_IN, Ordering::Release);
+    }
+
+    fn start_fade_out(&self, duration_ms: u32) {
+        self.duration_ms
+            .store(duration_ms.max(1), Ordering::Relaxed);
+        self.fade_out_done.store(false, Ordering::Release);
+        self.mode.store(FADE_OUT_TO_PAUSE, Ordering::Release);
+    }
+
+    fn is_fade_out_done(&self) -> bool {
+        self.fade_out_done.load(Ordering::Acquire)
+    }
+}
+
+/// 音频淡入淡出包装器：在实时回调中零锁应用 smoothstep 曲线，
+/// 用于暂停/恢复（150ms）与切歌/Seek（80ms）的柔和过渡，消除咔哒声与断崖感。
+struct FadeSource<S> {
+    inner: S,
+    control: Arc<FadeControl>,
+    gain: f32,
+    samples_per_ms: f32,
+}
+
+impl<S: rodio::Source<Item = f32>> FadeSource<S> {
+    fn new(inner: S, control: Arc<FadeControl>, start_gain: f32) -> Self {
+        let rate = inner.sample_rate().get() as f32;
+        let channels = inner.channels().get() as f32;
+        let samples_per_ms = (rate * channels / 1000.0).max(1.0);
+        Self {
+            inner,
+            control,
+            gain: start_gain.clamp(0.0, 1.0),
+            samples_per_ms,
+        }
+    }
+}
+
+impl<S: rodio::Source<Item = f32>> Iterator for FadeSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        let mode = self.control.mode.load(Ordering::Acquire);
+        match mode {
+            FADE_STEADY if self.gain >= 0.9999 => Some(sample),
+            FADE_IN | FADE_STEADY => {
+                let dur_ms = self.control.duration_ms.load(Ordering::Relaxed).max(1) as f32;
+                let step = 1.0 / (self.samples_per_ms * dur_ms);
+                self.gain = (self.gain + step).min(1.0);
+                if self.gain >= 1.0 {
+                    let _ = self.control.mode.compare_exchange(
+                        FADE_IN,
+                        FADE_STEADY,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                    return Some(sample);
+                }
+                let g = self.gain;
+                let eased = g * g * (3.0 - 2.0 * g);
+                Some(sample * eased)
+            }
+            FADE_OUT_TO_PAUSE => {
+                let dur_ms = self.control.duration_ms.load(Ordering::Relaxed).max(1) as f32;
+                let step = 1.0 / (self.samples_per_ms * dur_ms);
+                self.gain = (self.gain - step).max(0.0);
+                if self.gain <= 0.0 {
+                    self.control.fade_out_done.store(true, Ordering::Release);
+                    return Some(0.0);
+                }
+                let g = self.gain;
+                let eased = g * g * (3.0 - 2.0 * g);
+                Some(sample * eased)
+            }
+            _ => Some(sample),
+        }
+    }
+}
+
+impl<S: rodio::Source<Item = f32>> rodio::Source for FadeSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: std::time::Duration) -> Result<(), rodio::source::SeekError> {
+        let res = self.inner.try_seek(pos);
+        if res.is_ok() {
+            self.gain = 0.0;
+            self.control.start_fade_in(TRACK_FADE_IN_MS);
+        }
+        res
+    }
 }
 
 /// 响度均衡增益包装器：在实时音频回调中零锁、零分配地应用固定增益，
@@ -166,6 +304,74 @@ impl<S: rodio::Source> rodio::Source for LoudnessSource<S> {
     }
 }
 
+/// 耳机参数均衡器包装器：在实时音频回调中零锁读取目标预设，切换时自动 30ms 平滑交叉淡化。
+struct EqSource<S> {
+    inner: S,
+    shared: Arc<crate::eq::EqShared>,
+    seen_revision: u64,
+    processor: crate::eq::EqProcessor,
+}
+
+impl<S: rodio::Source<Item = f32>> EqSource<S> {
+    fn new(inner: S, shared: Arc<crate::eq::EqShared>) -> Self {
+        let seen_revision = shared.revision();
+        let initial = shared.snapshot();
+        let processor = crate::eq::EqProcessor::new(
+            inner.sample_rate().get(),
+            inner.channels().get(),
+            &initial,
+        );
+        Self {
+            inner,
+            shared,
+            seen_revision,
+            processor,
+        }
+    }
+}
+
+impl<S: rodio::Source<Item = f32>> Iterator for EqSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        let rev = self.shared.revision();
+        if rev != self.seen_revision {
+            if let Some(config) = self.shared.try_snapshot() {
+                self.processor.apply_config(&config);
+                self.seen_revision = rev;
+            }
+        }
+        Some(self.processor.process_sample(sample))
+    }
+}
+
+impl<S: rodio::Source<Item = f32>> rodio::Source for EqSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: std::time::Duration) -> Result<(), rodio::source::SeekError> {
+        let res = self.inner.try_seek(pos);
+        if res.is_ok() {
+            self.processor.reset();
+        }
+        res
+    }
+}
+
 /// 播放引擎句柄（可以在任意线程调用，内部只有发命令与读快照）。
 pub struct PlaybackEngine {
     tx: Sender<Command>,
@@ -174,17 +380,22 @@ pub struct PlaybackEngine {
     active_load_seq: Arc<AtomicU64>,
     loudness: crate::loudness::LoudnessManager,
     loudness_gain_bits: Arc<AtomicU32>,
+    eq_shared: Arc<crate::eq::EqShared>,
 }
 
 impl PlaybackEngine {
     pub fn with_volume(saved_volume: f32) -> Self {
-        Self::with_output(saved_volume, open_output, probe_default_output_id)
+        Self::with_output(
+            saved_volume,
+            open_output_for_device,
+            probe_default_output_id,
+        )
     }
 
     // 单测注入故障输出与设备探测，不触碰硬件/COM；正式运行始终使用上面的真实实现。
     fn with_output(
         saved_volume: f32,
-        open_output: impl FnMut(OutputErrors) -> OutputResult + Send + 'static,
+        open_output: impl FnMut(Option<&str>, OutputErrors) -> OutputResult + Send + 'static,
         probe: impl FnMut() -> Option<String> + Send + 'static,
     ) -> Self {
         let (tx, rx) = channel();
@@ -198,9 +409,11 @@ impl PlaybackEngine {
         let loudness =
             crate::loudness::LoudnessManager::new(crate::loudness::default_cache_path(), false);
         let loudness_gain_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let eq_shared = crate::eq::EqShared::new(crate::eq::EqConfig::default());
         let active_load_seq = Arc::new(AtomicU64::new(0));
         let worker_loudness = loudness.clone();
         let worker_gain_bits = Arc::clone(&loudness_gain_bits);
+        let worker_eq_shared = Arc::clone(&eq_shared);
         let worker_load_seq = Arc::clone(&active_load_seq);
         let state = snapshot.clone();
         let spawned = std::thread::Builder::new()
@@ -211,6 +424,7 @@ impl PlaybackEngine {
                     state,
                     worker_loudness,
                     worker_gain_bits,
+                    worker_eq_shared,
                     worker_load_seq,
                     open_output,
                     probe,
@@ -236,11 +450,30 @@ impl PlaybackEngine {
             active_load_seq,
             loudness,
             loudness_gain_bits,
+            eq_shared,
         }
     }
 
     pub fn loudness(&self) -> &crate::loudness::LoudnessManager {
         &self.loudness
+    }
+
+    /// 切换耳机参数均衡器（PEQ）配置，实时无爆音生效。
+    pub fn set_eq_config(&self, config: crate::eq::EqConfig) {
+        self.eq_shared.update(config);
+    }
+
+    /// 切换音频输出设备（`None` = 自动跟随系统默认设备），播放中无缝续播。
+    pub fn set_output_device(&self, device: Option<String>) {
+        let normalized = device.and_then(|name| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.send(Command::SetOutputDevice(normalized));
     }
 
     pub fn set_loudness_equalization(&self, enabled: bool) {
@@ -432,11 +665,15 @@ fn load_failed(
     }
 }
 
-fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
+fn sync_progress(
+    state: &Arc<Mutex<PlaybackSnapshot>>,
+    player: &rodio::Player,
+    pending_pause: bool,
+) {
     // 不拿快照锁调用 rodio，避免设备/解码器锁等待传染到 UI 的 snapshot()。
     let captured_at = std::time::Instant::now();
     let position = player.get_pos().as_secs_f64();
-    let playing = !player.is_paused() && !player.empty();
+    let playing = !pending_pause && !player.is_paused() && !player.empty();
     {
         let mut snap = state.lock().unwrap_or_else(|error| error.into_inner());
         if !snap.seek_pending {
@@ -488,6 +725,7 @@ fn mark_seek_failed(state: &Arc<Mutex<PlaybackSnapshot>>, sequence: u64, message
 ///
 /// 已播完的 rodio source 是不可逆的：`try_seek()` 会返回 `Ok` 但不会移动。
 /// 所以 seek 失败/源已结束时必须重新打开解码器，不能继续复用旧 `Player`。
+#[allow(clippy::too_many_arguments)]
 fn rebuild_player_at(
     mixer: &rodio::mixer::Mixer,
     path: &std::path::Path,
@@ -496,7 +734,8 @@ fn rebuild_player_at(
     paused: bool,
     loudness_gain_bits: Arc<AtomicU32>,
     initial_gain: f32,
-) -> Result<rodio::Player, String> {
+    eq_shared: Arc<crate::eq::EqShared>,
+) -> Result<(rodio::Player, Arc<FadeControl>), String> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(err) => {
@@ -513,11 +752,15 @@ fn rebuild_player_at(
         }
     };
     let (player, source) = rodio::Player::new();
+    let fade = FadeControl::new(FADE_IN, TRACK_FADE_IN_MS);
     player.set_volume(volume);
-    player.append(LoudnessSource::new(
-        decoder,
-        loudness_gain_bits,
-        initial_gain,
+    player.append(FadeSource::new(
+        EqSource::new(
+            LoudnessSource::new(decoder, loudness_gain_bits, initial_gain),
+            eq_shared,
+        ),
+        Arc::clone(&fade),
+        0.0,
     ));
     // 先暂停并挂到 mixer，再执行 try_seek：rodio 的 try_seek 需要音频回调驱动才会返回，
     // 挂入前已 pause()，不会从旧起点漏出声音。
@@ -529,7 +772,7 @@ fn rebuild_player_at(
     if !paused {
         player.play();
     }
-    Ok(player)
+    Ok((player, fade))
 }
 
 /// 处理 cpal 的流错误。
@@ -558,7 +801,56 @@ fn record_stream_error(err: &rodio::cpal::StreamError, errors: &OutputErrors) ->
     event
 }
 
-fn open_output(errors: OutputErrors) -> OutputResult {
+/// 枚举当前系统可用的音频输出设备名称（去重排序）。
+pub fn list_output_devices() -> Vec<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = devices
+        .filter_map(|dev| {
+            dev.description()
+                .ok()
+                .map(|desc| desc.name().trim().to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn open_output_for_device(preferred: Option<&str>, errors: OutputErrors) -> OutputResult {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    if let Some(target_name) = preferred.map(str::trim).filter(|name| !name.is_empty()) {
+        let host = rodio::cpal::default_host();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                let matches = dev
+                    .description()
+                    .ok()
+                    .is_some_and(|desc| desc.name().trim() == target_name);
+                if matches {
+                    if let Ok(builder) = rodio::DeviceSinkBuilder::from_device(dev) {
+                        let cb_errors = errors.clone();
+                        match builder
+                            .with_error_callback(move |err| {
+                                record_stream_error(&err, &cb_errors);
+                            })
+                            .open_sink_or_fallback()
+                        {
+                            Ok(sink) => return Ok(sink),
+                            Err(err) => {
+                                log_engine_failure("打开指定音频设备失败，回退默认设备", &err);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
     rodio::DeviceSinkBuilder::from_default_device()?
         .with_error_callback(move |err| {
             record_stream_error(&err, &errors);
@@ -636,18 +928,21 @@ impl DeviceWatcher {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audio_thread(
     rx: Receiver<Command>,
     state: Arc<Mutex<PlaybackSnapshot>>,
     loudness: crate::loudness::LoudnessManager,
     loudness_gain_bits: Arc<AtomicU32>,
+    eq_shared: Arc<crate::eq::EqShared>,
     active_load_seq: Arc<AtomicU64>,
-    mut open_output: impl FnMut(OutputErrors) -> OutputResult,
+    mut open_output: impl FnMut(Option<&str>, OutputErrors) -> OutputResult,
     mut probe: impl FnMut() -> Option<String>,
 ) {
     let stream_error = Arc::new(Mutex::new(None));
+    let mut preferred_device: Option<String> = None;
     // 失效的输出会在下一次装载时重新打开，不把启动时/休眠后的失败永久锁死。
-    let mut output = match open_output(stream_error.clone()) {
+    let mut output = match open_output(preferred_device.as_deref(), stream_error.clone()) {
         Ok(device) => Some(device),
         Err(err) => {
             log_engine_failure("音频设备不可用", &err);
@@ -657,6 +952,9 @@ fn audio_thread(
     };
 
     let mut player: Option<rodio::Player> = None;
+    let mut fade_control: Option<Arc<FadeControl>> = None;
+    // 是否正在执行 150ms 淡出暂停：期间 UI 已显示为暂停，等淡出归零后再真正调用 player.pause()。
+    let mut pending_pause = false;
     // 重建输出时要从原位置续播，必须记住当前曲目的文件路径。
     let mut current_path: Option<PathBuf> = None;
     let mut device_watcher = DeviceWatcher::new(probe());
@@ -672,6 +970,8 @@ fn audio_thread(
             if let Some(previous) = player.take() {
                 previous.stop();
             }
+            fade_control = None;
+            pending_pause = false;
             current_path = None;
             output = None;
             set_error(&state, error);
@@ -686,21 +986,31 @@ fn audio_thread(
         };
         let Some(command) = command else {
             if let Some(current) = &player {
+                if pending_pause
+                    && fade_control
+                        .as_ref()
+                        .is_none_or(|fade| fade.is_fade_out_done())
+                {
+                    current.pause();
+                    pending_pause = false;
+                }
                 if watchdog.stalled(
                     current.get_pos().as_secs_f64(),
-                    !current.is_paused() && !current.empty(),
+                    !pending_pause && !current.is_paused() && !current.empty(),
                     std::time::Instant::now(),
                 ) {
                     if let Some(previous) = player.take() {
                         previous.stop();
                     }
+                    fade_control = None;
+                    pending_pause = false;
                     current_path = None;
                     output = None;
                     set_error(&state, "音频输出长时间无响应，请重试播放".to_string());
                     finished_reported = true;
                     continue;
                 }
-                sync_progress(&state, current);
+                sync_progress(&state, current, pending_pause);
                 // 播完：置 finished，UI 会据此自动切下一首
                 // 注意：sync_progress 会把 playing 置 false，所以这里不能用 playing 判断，
                 // 必须用本地的 finished_reported 标志（否则自动下一首永远不触发）。
@@ -708,26 +1018,27 @@ fn audio_thread(
                 let mut snap = state.lock().unwrap_or_else(|error| error.into_inner());
                 if should_report_completion(empty, finished_reported, snap.seek_pending) {
                     finished_reported = true;
+                    pending_pause = false;
                     snap.playing = false;
                     snap.finished = true;
                     snap.finished_seq = snap.finished_seq.wrapping_add(1);
                 }
             }
-            // 设备切换放在「播完」判定**之后**：如果恰好在这个 tick 播完，
-            // 必须先上报 finished（UI 才会切下一首），否则重建输出会把空播放器
-            // 丢掉，finished 永远不触发，播放会卡在上一首的结尾。
-            // 系统默认输出设备被切换（Windows 音响 → USB 耳机、macOS 换 AirPods…）：
-            // 已打开的流仍绑在旧设备上，不重建就得重启应用才生效。
-            if device_watcher.poll(&mut probe) {
-                follow_default_output(
+            // 设备切换放在「播完」判定**之后**：仅当未锁定特定输出设备时，自动跟随系统默认设备。
+            if preferred_device.is_none() && device_watcher.poll(&mut probe) {
+                switch_output_device(
+                    preferred_device.as_deref(),
                     &mut output,
                     &mut player,
+                    &mut fade_control,
+                    &mut pending_pause,
                     &mut current_path,
                     &mut watchdog,
                     &state,
                     &stream_error,
                     &mut open_output,
                     &loudness_gain_bits,
+                    &eq_shared,
                 );
             }
             continue;
@@ -745,8 +1056,10 @@ fn audio_thread(
                 if let Some(previous) = player.take() {
                     previous.stop();
                 }
+                fade_control = None;
+                pending_pause = false;
                 if output.is_none() {
-                    match open_output(stream_error.clone()) {
+                    match open_output(preferred_device.as_deref(), stream_error.clone()) {
                         Ok(device) => output = Some(device),
                         Err(err) => {
                             log_engine_failure("装载时重开音频设备失败", &err);
@@ -788,6 +1101,7 @@ fn audio_thread(
                     }
                 };
                 let (new_player, source) = rodio::Player::new();
+                let new_fade = FadeControl::new(FADE_IN, TRACK_FADE_IN_MS);
                 let volume = state
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -802,10 +1116,13 @@ fn audio_thread(
                 };
                 loudness_gain_bits.store(target_gain.to_bits(), Ordering::Relaxed);
                 new_player.set_volume(volume);
-                new_player.append(LoudnessSource::new(
-                    decoder,
-                    Arc::clone(&loudness_gain_bits),
-                    target_gain,
+                new_player.append(FadeSource::new(
+                    EqSource::new(
+                        LoudnessSource::new(decoder, Arc::clone(&loudness_gain_bits), target_gain),
+                        Arc::clone(&eq_shared),
+                    ),
+                    Arc::clone(&new_fade),
+                    0.0,
                 ));
                 // 先暂停再接到 mixer：恢复上次进度时不会先漏出一小段开头。
                 new_player.pause();
@@ -846,17 +1163,25 @@ fn audio_thread(
                     );
                 }
                 player = Some(new_player);
+                fade_control = Some(new_fade);
                 current_path = Some(path);
                 watchdog = OutputWatchdog::new(std::time::Instant::now());
             }
             Command::Toggle => {
                 if let Some(current) = &player {
-                    if current.is_paused() {
+                    if current.is_paused() || pending_pause {
+                        pending_pause = false;
+                        if let Some(fade) = &fade_control {
+                            fade.start_fade_in(PAUSE_FADE_MS);
+                        }
                         current.play();
+                    } else if let Some(fade) = &fade_control {
+                        fade.start_fade_out(PAUSE_FADE_MS);
+                        pending_pause = true;
                     } else {
                         current.pause();
                     }
-                    sync_progress(&state, current);
+                    sync_progress(&state, current, pending_pause);
                 } else {
                     set_error(&state, "还没有可播放的曲目".to_string());
                 }
@@ -881,7 +1206,13 @@ fn audio_thread(
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .volume;
-                let paused = player.as_ref().is_some_and(rodio::Player::is_paused);
+                let paused = pending_pause || player.as_ref().is_some_and(rodio::Player::is_paused);
+                if pending_pause {
+                    if let Some(current) = &player {
+                        current.pause();
+                    }
+                    pending_pause = false;
+                }
                 let in_place = player
                     .as_ref()
                     .filter(|current| !current.empty())
@@ -896,8 +1227,9 @@ fn audio_thread(
                 if let Some(previous) = player.take() {
                     previous.stop();
                 }
+                fade_control = None;
                 if output.is_none() {
-                    match open_output(stream_error.clone()) {
+                    match open_output(preferred_device.as_deref(), stream_error.clone()) {
                         Ok(device) => output = Some(device),
                         Err(err) => {
                             finished_reported = true;
@@ -928,9 +1260,11 @@ fn audio_thread(
                     paused,
                     Arc::clone(&loudness_gain_bits),
                     initial_gain,
+                    Arc::clone(&eq_shared),
                 ) {
-                    Ok(rebuilt) => {
+                    Ok((rebuilt, rebuilt_fade)) => {
                         player = Some(rebuilt);
+                        fade_control = Some(rebuilt_fade);
                         watchdog = OutputWatchdog::new(std::time::Instant::now());
                         mark_seek_succeeded(&state, sequence, seconds, !paused);
                         finished_reported = false;
@@ -952,49 +1286,70 @@ fn audio_thread(
                     snap.volume = volume;
                 }
             }
+            Command::SetOutputDevice(next_device) => {
+                if preferred_device != next_device {
+                    preferred_device = next_device;
+                    switch_output_device(
+                        preferred_device.as_deref(),
+                        &mut output,
+                        &mut player,
+                        &mut fade_control,
+                        &mut pending_pause,
+                        &mut current_path,
+                        &mut watchdog,
+                        &state,
+                        &stream_error,
+                        &mut open_output,
+                        &loudness_gain_bits,
+                        &eq_shared,
+                    );
+                }
+            }
         }
         if let Some(current) = &player {
-            sync_progress(&state, current);
+            sync_progress(&state, current, pending_pause);
         }
     }
 }
 
-/// 默认设备变化后把输出重建到新设备，并从原位置继续播放。
-///
-/// 打开新设备失败时**保留旧流**（例如目标设备刚好在枚举瞬间消失），这次切换就此放弃：
-/// 设备探测器已经记住了新的默认设备，下一次轮询不会再报同一次变化。
+/// 切换输出设备（手动选择或跟随系统默认变更）后把输出重建到新设备，并从原位置继续播放。
 #[allow(clippy::too_many_arguments)]
-fn follow_default_output(
+fn switch_output_device(
+    preferred: Option<&str>,
     output: &mut Option<rodio::MixerDeviceSink>,
     player: &mut Option<rodio::Player>,
+    fade_control: &mut Option<Arc<FadeControl>>,
+    pending_pause: &mut bool,
     current_path: &mut Option<PathBuf>,
     watchdog: &mut OutputWatchdog,
     state: &Arc<Mutex<PlaybackSnapshot>>,
     stream_error: &Arc<Mutex<Option<String>>>,
-    open_output: &mut impl FnMut(OutputErrors) -> OutputResult,
+    open_output: &mut impl FnMut(Option<&str>, OutputErrors) -> OutputResult,
     loudness_gain_bits: &Arc<AtomicU32>,
+    eq_shared: &Arc<crate::eq::EqShared>,
 ) {
     // 先把续播信息取出来，再去动旧流。
     let resume = player
         .as_ref()
         .filter(|current| !current.empty())
-        .map(|current| (current.get_pos(), current.is_paused()));
+        .map(|current| (current.get_pos(), *pending_pause || current.is_paused()));
     let volume = state
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .volume;
 
-    let new_output = match open_output(stream_error.clone()) {
+    let new_output = match open_output(preferred, stream_error.clone()) {
         Ok(new_output) => new_output,
         Err(err) => {
-            // 每次设备变化只走到这里一次；不记日志的话「换了默认设备却没生效」无从排查。
-            log_engine_failure("跟随默认输出失败", &err);
+            log_engine_failure("切换音频输出设备失败", &err);
             return;
         }
     };
     if let Some(previous) = player.take() {
         previous.stop();
     }
+    *fade_control = None;
+    *pending_pause = false;
     *output = Some(new_output);
 
     let Some((position, paused)) = resume else {
@@ -1010,7 +1365,7 @@ fn follow_default_output(
         return;
     };
     let initial_gain = f32::from_bits(loudness_gain_bits.load(Ordering::Relaxed));
-    let new_player = match rebuild_player_at(
+    let (new_player, new_fade) = match rebuild_player_at(
         device.mixer(),
         &path,
         position,
@@ -1018,8 +1373,9 @@ fn follow_default_output(
         paused,
         Arc::clone(loudness_gain_bits),
         initial_gain,
+        Arc::clone(eq_shared),
     ) {
-        Ok(player) => player,
+        Ok(rebuilt) => rebuilt,
         Err(err) => {
             log_engine_failure("切换音频设备后重新打开失败", &err);
             set_error(state, "切换音频设备后没能继续播放。".to_string());
@@ -1027,6 +1383,7 @@ fn follow_default_output(
         }
     };
     *player = Some(new_player);
+    *fade_control = Some(new_fade);
     *watchdog = OutputWatchdog::new(std::time::Instant::now());
     {
         let mut snap = state.lock().unwrap_or_else(|error| error.into_inner());
@@ -1096,6 +1453,7 @@ mod tests {
                 false,
             ),
             loudness_gain_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            eq_shared: crate::eq::EqShared::new(crate::eq::EqConfig::default()),
         };
 
         engine.seek(10.0);
@@ -1241,7 +1599,7 @@ mod tests {
         let worker_opens = opens.clone();
         let engine = PlaybackEngine::with_output(
             0.0,
-            move |_| {
+            move |_, _| {
                 worker_opens.fetch_add(1, Ordering::SeqCst);
                 Err(rodio::DeviceSinkError::NoDevice)
             },
@@ -1282,6 +1640,7 @@ mod tests {
                 false,
             ),
             loudness_gain_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            eq_shared: crate::eq::EqShared::new(crate::eq::EqConfig::default()),
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cached.m4a");
@@ -1349,7 +1708,7 @@ mod tests {
     fn engine_starts_without_audio_device_and_reports_state() {
         // 确定性模拟没有音频设备：不依赖 runner 恰好未安装声卡。
         let engine =
-            PlaybackEngine::with_output(1.0, |_| Err(rodio::DeviceSinkError::NoDevice), || None);
+            PlaybackEngine::with_output(1.0, |_, _| Err(rodio::DeviceSinkError::NoDevice), || None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while engine.snapshot().error.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));

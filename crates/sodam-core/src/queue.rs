@@ -356,6 +356,56 @@ impl Queue {
         Some(removed)
     }
 
+    /// 将曲目插入到当前播放曲目的下一位（「下一首播放」）。
+    ///
+    /// - 队列为空时：放入队列并选中它，返回 `true`（调用方应立刻开始播放）。
+    /// - 队列非空时：插到 `index + 1`（若已在队列中且非当前曲目，则移至 `index + 1`），
+    ///   并同步更新随机播放轮次使它排在下一首，返回 `false`。
+    pub fn insert_next(&mut self, track: TrackItem) -> bool {
+        if self.tracks.is_empty() {
+            self.tracks.push(track);
+            self.index = 0;
+            self.history.clear();
+            self.shuffle_round.clear();
+            self.redo = None;
+            self.bump();
+            return true;
+        }
+        if self.tracks[self.index].id == track.id {
+            return false;
+        }
+        if let Some(existing) = self.tracks.iter().position(|item| item.id == track.id) {
+            self.tracks.remove(existing);
+            if existing < self.index {
+                self.index -= 1;
+            }
+            self.shift_indices_for_removal(existing);
+        }
+        let target = self.index + 1;
+        self.tracks.insert(target, track);
+        self.shift_indices_for_insertion(target);
+        // 即使在随机模式下，用户显式点「下一首播放」也应排在下一位。
+        self.redo = None;
+        self.shuffle_round.retain(|value| *value != target);
+        self.shuffle_round.insert(0, target);
+        self.bump();
+        false
+    }
+
+    /// 在 `inserted` 处插入新项后，同步 `shuffle_round` 与 `history` 里的下标。
+    fn shift_indices_for_insertion(&mut self, inserted: usize) {
+        let adjust = |value: &mut usize| {
+            if *value >= inserted {
+                *value += 1;
+            }
+        };
+        self.shuffle_round.iter_mut().for_each(adjust);
+        self.history.iter_mut().for_each(adjust);
+        if let Some(value) = self.redo.as_mut() {
+            adjust(value);
+        }
+    }
+
     /// 移除第 `removed` 项后，同步 `shuffle_round` 与 `history` 里的下标。
     fn shift_indices_for_removal(&mut self, removed: usize) {
         let adjust = |value: &mut usize| {
@@ -460,6 +510,45 @@ mod tests {
         assert_eq!(queue.rewind().unwrap().title, "t0");
         assert_eq!(queue.rewind().unwrap().title, "t2");
         assert_eq!(queue.jump(1).unwrap().title, "t1");
+    }
+
+    #[test]
+    fn insert_next_places_track_immediately_after_current_in_list_and_shuffle() {
+        // 空队列：返回 true 并成为当前项
+        let mut empty = Queue::default();
+        let first = TrackItem {
+            id: "a".into(),
+            title: "A".into(),
+            ..Default::default()
+        };
+        assert!(empty.insert_next(first));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty.current().unwrap().id, "a");
+
+        // 列表循环：插入新歌到 index + 1
+        let mut queue = Queue::new(tracks(3));
+        queue.jump(1); // current = t1
+        let extra = TrackItem {
+            id: "extra".into(),
+            title: "extra".into(),
+            ..Default::default()
+        };
+        assert!(!queue.insert_next(extra));
+        assert_eq!(queue.current().unwrap().id, "1");
+        assert_eq!(queue.advance().unwrap().id, "extra");
+
+        // 随机模式：把队列里已有的歌提前到下一首，advance 立即播到它
+        let mut shuffle = Queue::new(tracks(5));
+        shuffle.mode = PlayMode::Shuffle;
+        shuffle.jump(2); // current = t2
+        let moved = TrackItem {
+            id: "0".into(),
+            title: "t0".into(),
+            ..Default::default()
+        };
+        assert!(!shuffle.insert_next(moved));
+        assert_eq!(shuffle.current().unwrap().id, "2");
+        assert_eq!(shuffle.advance().unwrap().id, "0");
     }
 
     #[test]

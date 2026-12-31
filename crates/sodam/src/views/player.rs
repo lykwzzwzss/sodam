@@ -813,20 +813,16 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                 content = content.blur(px(blur_px));
             }
         }
-        let (effective_scale, effective_inset) = if lyrics_3d && near_view {
-            (scale, inset)
+        let (effective_scale, effective_inset, effective_curve) = if lyrics_3d && near_view {
+            (scale, inset, curve)
         } else {
-            (1.0, 0.0)
+            (1.0, 0.0, 0.0)
         };
         // 把 3D 缩进与交错位移合并到同一层 `layer_translate`，并跳过无感知的极小变换，
         // 减少 Windows D3D11 串行离屏 `push_filter` 切换次数。
         let needs_scale = lyrics_3d && near_view && (scale - 1.0).abs() > 0.002;
-        let tx = if lyrics_3d && near_view {
-            inset * scale
-        } else {
-            0.0
-        };
-        let ty = shift + curve;
+        let tx = effective_inset * effective_scale;
+        let ty = shift + effective_curve;
         let needs_translate = tx.abs() > 0.05 || ty.abs() > 0.05;
         if needs_scale {
             content = content
@@ -866,6 +862,7 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
             active_weight,
             effective_scale,
             effective_inset,
+            ty,
         );
         let at_ms = lyrics.lines.get(index).and_then(|line| line.at_ms);
         let hover_entity = entity.clone();
@@ -1364,8 +1361,8 @@ struct LyricHoverFrame {
     height: f32,
 }
 
-/// 计算单行歌词「虚选中」背景框的几何尺寸，随当前行字号比例、立体缩进与景深缩放同步，
-/// 保证悬停高亮严格贴合变换后的歌词块而不发生上下/左右错位。
+/// 计算单行歌词「虚选中」背景框的几何尺寸，随当前行字号比例、立体缩进、景深缩放
+/// 以及纵向偏移（3D 曲率位移 + 交错滚动位移）同步，保证悬停高亮严格贴合变换后的歌词块而不错位。
 fn lyric_hover_frame(
     panel_w: f32,
     content_h: f32,
@@ -1373,6 +1370,7 @@ fn lyric_hover_frame(
     active_weight: f32,
     scale: f32,
     inset: f32,
+    offset_y: f32,
 ) -> LyricHoverFrame {
     const PILL_PAD_Y: f32 = 7.0;
     let active_weight = active_weight.clamp(0.0, 1.0);
@@ -1389,8 +1387,8 @@ fn lyric_hover_frame(
     let top_trim = english_h * 0.08 * (1.0 - active_weight);
     let raw_top = -PILL_PAD_Y + top_trim;
     let raw_bottom = content_h + PILL_PAD_Y;
-    let top = origin_y + (raw_top - origin_y) * scale;
-    let bottom = origin_y + (raw_bottom - origin_y) * scale;
+    let top = origin_y + (raw_top - origin_y) * scale + offset_y;
+    let bottom = origin_y + (raw_bottom - origin_y) * scale + offset_y;
     let height = (bottom - top).max(20.0);
 
     LyricHoverFrame {
@@ -1694,20 +1692,22 @@ mod tests {
     #[test]
     fn lyric_hover_frame_distinguishes_active_and_tracks_3d_perspective() {
         // 不开立体：当前行更宽，其余行保持完全一致的宽度与高度。
-        let active_2d = lyric_hover_frame(560.0, 64.0, 38.0, 1.0, 1.0, 0.0);
-        let near_2d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 1.0, 0.0);
-        let far_2d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 1.0, 0.0);
+        let active_2d = lyric_hover_frame(560.0, 64.0, 38.0, 1.0, 1.0, 0.0, 0.0);
+        let near_2d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 1.0, 0.0, 0.0);
+        let far_2d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 1.0, 0.0, 0.0);
         assert!(active_2d.width > near_2d.width);
         assert_eq!(near_2d, far_2d);
         assert_eq!(active_2d.left, 0.0);
         assert_eq!(near_2d.left, 0.0);
 
-        // 开启立体：越远缩放越小、左缩进越大，虚选中越窄且左缘紧跟文本缩进。
-        let near_3d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 0.94, 7.5);
-        let far_3d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 0.72, 34.7);
+        // 开启立体：越远缩放越小、左缩进越大，虚选中越窄且左缘与纵向曲率偏移紧跟文本。
+        let near_3d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 0.94, 7.5, -4.0);
+        let far_3d = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 0.72, 34.7, -26.0);
+        let far_3d_unshifted = lyric_hover_frame(560.0, 64.0, 38.0, 0.0, 0.72, 34.7, 0.0);
         assert!(near_2d.width > near_3d.width);
         assert!(near_3d.width > far_3d.width);
         assert!((far_3d.left - 34.7 * 0.72).abs() < 1e-4);
         assert!(far_3d.height < near_3d.height);
+        assert!((far_3d.top - (far_3d_unshifted.top - 26.0)).abs() < 1e-4);
     }
 }

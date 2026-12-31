@@ -73,11 +73,49 @@ impl Root {
         .detach();
     }
 
-    pub(crate) fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
         if self.queue_open || self.queue_closing {
             self.close_queue(cx);
         } else {
             self.open_queue(cx);
+        }
+    }
+
+    /// 打开曲目右键菜单。
+    pub(crate) fn open_track_menu(
+        &mut self,
+        track: TrackItem,
+        path: std::path::PathBuf,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_queue_menu(cx);
+        self.track_menu_seq = self.track_menu_seq.wrapping_add(1);
+        self.track_menu = Some(crate::app::TrackMenu {
+            track,
+            path,
+            position,
+        });
+        cx.notify();
+    }
+
+    /// 关闭曲目右键菜单。
+    pub(crate) fn close_track_menu(&mut self, cx: &mut Context<Self>) {
+        if self.track_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 将曲目插入到当前播放曲目的下一位；若队列为空则直接开始播放。
+    pub(crate) fn play_next_track(&mut self, track: TrackItem, cx: &mut Context<Self>) {
+        self.close_track_menu(cx);
+        let should_start = self.queue.insert_next(track.clone());
+        self.persist_session();
+        if should_start {
+            self.start_track(cx);
+        } else {
+            self.set_status("已添加到下一首播放", &[]);
+            cx.notify();
         }
     }
 

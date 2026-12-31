@@ -213,14 +213,103 @@ pub fn parse_ttml(xml: &str) -> Option<Lyrics> {
         });
     }
 
+    lines.retain(|line| !is_non_lyric_marker(&line.text));
     if lines.is_empty() {
         return None;
     }
     let synced = lines.iter().any(|l| l.at_ms.is_some());
     if synced {
         lines.sort_by_key(|l| l.at_ms.unwrap_or(u64::MAX));
+        sanitize_ttml_word_bounds(&mut lines);
     }
     Some(Lyrics { lines, synced })
+}
+
+/// 过滤孤立的段落/人声标记行（如「童声」「合」「间奏」「小序」「Rap」等），
+/// 避免它们抢占高亮焦点或打断上一句主歌词。
+fn is_non_lyric_marker(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches([':', '：']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "合" | "男"
+            | "女"
+            | "童声"
+            | "合唱"
+            | "独唱"
+            | "齐唱"
+            | "戏腔"
+            | "念白"
+            | "旁白"
+            | "间奏"
+            | "尾奏"
+            | "前奏"
+            | "小序"
+            | "序"
+            | "尾声"
+            | "和声"
+    ) || matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "rap" | "chorus" | "verse" | "bridge" | "intro" | "outro"
+    )
+}
+
+/// 修正对齐器在相邻句叠词处把上一句尾字吸附到下一句起点的畸形时间戳
+/// （例如「碗底便是天涯」的「涯」被吸到下一句「天涯远…」之后，导致整句一直卡在「天」）。
+fn sanitize_ttml_word_bounds(lines: &mut [LyricLine]) {
+    for i in 0..lines.len().saturating_sub(1) {
+        let Some(next_at) = lines[i + 1].at_ms else {
+            continue;
+        };
+        let Some(words) = lines[i].words.as_mut() else {
+            continue;
+        };
+        if words.is_empty() {
+            continue;
+        }
+        let last_idx = words.len() - 1;
+        if words[last_idx].start_ms >= next_at {
+            if last_idx > 0 {
+                let prev_start = words[last_idx - 1].start_ms;
+                let prev_end = words[last_idx - 1].end_ms.min(next_at);
+                let prev_span = prev_end.saturating_sub(prev_start);
+                if prev_span > 500 {
+                    // 前一字被拉长吞掉了尾字的拖音：给前一字留自然时长，余下归尾字。
+                    let keep = ((prev_span as f32) * 0.35).round() as u64;
+                    let split =
+                        prev_start + keep.clamp(300, 900).min(prev_span.saturating_sub(200));
+                    words[last_idx - 1].end_ms = split;
+                    words[last_idx].start_ms = split;
+                    words[last_idx].end_ms = prev_end;
+                } else {
+                    let target_start = next_at.saturating_sub(220);
+                    let start = if prev_end > target_start {
+                        // 前一字也紧贴下一句：在不把前一字压扁(<120ms)的前提下回退一点，
+                        // 给尾字留出可见的点亮窗口。
+                        let adjusted_prev_end = target_start.max(prev_start.saturating_add(120));
+                        words[last_idx - 1].end_ms = adjusted_prev_end;
+                        adjusted_prev_end
+                    } else {
+                        target_start
+                    };
+                    words[last_idx].start_ms = start;
+                    words[last_idx].end_ms = next_at.max(start.saturating_add(50));
+                }
+            } else {
+                let start = next_at.saturating_sub(220);
+                words[last_idx].start_ms = start;
+                words[last_idx].end_ms = next_at;
+            }
+            lines[i].end_ms = Some(words[last_idx].end_ms);
+        } else if words[last_idx].end_ms > next_at {
+            words[last_idx].end_ms = next_at.max(words[last_idx].start_ms.saturating_add(50));
+            if let Some(end) = lines[i].end_ms.as_mut() {
+                *end = (*end).min(words[last_idx].end_ms);
+            }
+        }
+    }
 }
 
 fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
@@ -916,5 +1005,37 @@ mod tests {
         assert_eq!(parsed.lines[0].text, "逐字");
         assert!(parsed.lines[0].words.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttml_sanitizes_trailing_word_past_next_line() {
+        let xml = r#"<tt><body><div>
+            <p begin="00:46.059" end="00:51.130">
+                <span begin="00:47.379" end="00:50.169">天</span>
+                <span begin="00:50.959" end="00:51.130">涯</span>
+            </p>
+            <p begin="00:50.930" end="00:53.940">
+                <span begin="00:50.930" end="00:51.077">天</span>
+                <span begin="00:51.089" end="00:51.472">涯</span>
+            </p>
+        </div></body></tt>"#;
+        let parsed = parse_ttml(xml).expect("ttml");
+        let words = parsed.lines[0].words.as_ref().expect("words");
+        assert!(words[1].start_ms < 50_930, "尾字起点应拉回下一句之前");
+        assert!(words[1].end_ms <= 50_930, "尾字结束不应越过下一句起点");
+        assert_eq!(words[0].end_ms, words[1].start_ms);
+    }
+
+    #[test]
+    fn ttml_filters_isolated_section_and_vocal_markers() {
+        let xml = r#"<tt><body><div>
+            <p begin="00:04.501" end="00:04.960"><span>小</span><span>序</span></p>
+            <p begin="01:47.280" end="01:53.380"><span>琐</span><span>绳</span></p>
+            <p begin="01:47.309" end="01:48.346"><span>童</span><span>声</span></p>
+            <p begin="01:53.379" end="01:53.598"><span>合</span></p>
+        </div></body></tt>"#;
+        let parsed = parse_ttml(xml).expect("ttml");
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].text, "琐绳");
     }
 }

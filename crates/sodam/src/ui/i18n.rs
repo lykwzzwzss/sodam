@@ -166,6 +166,18 @@ impl Language {
             "在播放页显示第二行歌词译文" => "Show translated lyrics on the player page",
             "响度均衡" => "Loudness Equalization",
             "自动平衡不同歌曲的播放音量。" => "Automatically balance playback volume across tracks.",
+            "耳机均衡器 (PEQ)" => "Headphone EQ (PEQ)",
+            "针对特定耳机优化频响曲线，实时无爆音切换" => {
+                "Tune frequency response for specific headphones in real time"
+            }
+            "水月雨 Old Fashioned 温和日常：适度补足低频与 4.5 kHz 细节（Preamp -6 dB）" => {
+                "Moondrop Old Fashioned Mild: gentle bass & 4.5 kHz lift (Preamp -6 dB)"
+            }
+            "水月雨 Old Fashioned Harman 校正：基于 oratory1990 实测 10 段 PEQ（Preamp -14.5 dB）" => {
+                "Moondrop Old Fashioned Harman: 10-band PEQ by oratory1990 (Preamp -14.5 dB)"
+            }
+            "Old Fashioned · 温和" => "Old Fashioned · Mild",
+            "Old Fashioned · Harman" => "Old Fashioned · Harman",
             "任务栏快捷播控" => "Taskbar Player",
             "在 Windows 任务栏右侧嵌入迷你播放条" => "Embed mini player in Windows taskbar",
             "开启" => "On",
@@ -215,6 +227,37 @@ impl Language {
             "适中" => "Medium",
             "半粗" => "Semibold",
             "粗体" => "Bold",
+            "下一首播放" => "Play Next",
+            "在文件夹中显示" => "Show in Folder",
+            "已添加到下一首播放" => "Added to play next",
+            "无法打开文件所在文件夹" => "Could not open containing folder",
+            "针对特定耳机优化频响曲线，支持导入 AutoEQ .txt 实时无爆音切换" => {
+                "Optimize frequency response for headphones, with click-free switching and AutoEQ .txt import"
+            }
+            "自定义预设：{}（{} 段，Preamp {} dB）" => {
+                "Custom profile: {} ({} bands, Preamp {} dB)"
+            }
+            "尚未导入自定义 AutoEQ 预设" => "No custom AutoEQ profile imported yet",
+            "导入 AutoEQ" => "Import AutoEQ",
+            "导入 AutoEQ / Equalizer APO 预设 (.txt)" => {
+                "Import AutoEQ / Equalizer APO Profile (.txt)"
+            }
+            "当前平台暂不支持文件选择框导入预设" => {
+                "File picker import is not yet supported on this platform"
+            }
+            "已导入 EQ 预设：{}（{} 段）" => "Imported EQ profile: {} ({} bands)",
+            "导入失败：请确认是有效的 AutoEQ / Equalizer APO 文本文件" => {
+                "Import failed: please select a valid AutoEQ / Equalizer APO text file"
+            }
+            "音频输出设备" => "Audio Output Device",
+            "当前已锁定输出设备：{}（切换立即生效）" => {
+                "Locked to output device: {} (switches immediately)"
+            }
+            "自动跟随系统默认输出设备，插拔耳机/小尾巴时无缝续播" => {
+                "Follow system default output automatically with seamless resume on device changes"
+            }
+            "跟随系统默认" => "System Default",
+            "刷新设备" => "Refresh",
             _ => return None,
         })
     }

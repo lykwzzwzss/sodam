@@ -41,6 +41,13 @@ pub struct QueueMenu {
     pub position: gpui::Point<gpui::Pixels>,
 }
 
+/// 曲目列表右键菜单状态：被点中的曲目、文件路径与鼠标位置。
+pub struct TrackMenu {
+    pub track: TrackItem,
+    pub path: PathBuf,
+    pub position: gpui::Point<gpui::Pixels>,
+}
+
 /// 封面主题色的过渡状态：切歌/切歌单时 9 阶色板连续变化。
 pub(crate) struct PaletteAnim {
     pub from: sodam_core::artwork::Palette,
@@ -358,6 +365,13 @@ pub struct Root {
     /// 搜索框焦点描边的过渡（只在状态真正变化时换代次，首帧不闪）。
     pub(crate) search_focus_shown: bool,
     pub(crate) search_focus_seq: u64,
+    /// 曲目右键菜单状态与动画代次。
+    pub(crate) track_menu: Option<TrackMenu>,
+    pub(crate) track_menu_seq: u64,
+    /// 最近一次扫描记录的目录指纹（后台热更新监听用）。
+    pub(crate) local_fingerprint: Option<u64>,
+    /// 当前枚举到的系统音频输出设备名称列表。
+    pub(crate) audio_output_devices: Vec<String>,
     /// 正在播放行的高亮过渡。
     pub(crate) now_playing_fade: NowPlayingFade,
     /// 队列删除后的幽灵行与重排动画。
@@ -532,6 +546,13 @@ impl Root {
         theme::set_flow_mix(initial_flow);
         let engine = PlaybackEngine::with_volume(settings.volume);
         engine.set_loudness_equalization(settings.loudness_equalization);
+        engine.set_eq_config(sodam_core::EqConfig {
+            preset: settings.eq_preset,
+            custom: settings.custom_eq.clone(),
+        });
+        if settings.audio_output_device.is_some() {
+            engine.set_output_device(settings.audio_output_device.clone());
+        }
         let mut settings = settings;
         settings.volume = engine.snapshot().volume;
         // 有上次会话（或旧版本只记了单曲与进度）就等曲库扫完再恢复；此时还不知道文件在不在。
@@ -652,6 +673,10 @@ impl Root {
             mute_icon_seq: 0,
             search_focus_shown: false,
             search_focus_seq: 0,
+            track_menu: None,
+            track_menu_seq: 0,
+            local_fingerprint: None,
+            audio_output_devices: Vec::new(),
             now_playing_fade: NowPlayingFade::default(),
             queue_removal: None,
             queue_reflow_seq: 0,
@@ -755,6 +780,8 @@ impl Root {
             .detach();
         }
         Self::start_heartbeat(cx);
+        Self::start_library_watcher(cx);
+        root.refresh_output_devices(cx);
 
         // 开发验证用：`SODAM_AUTOPLAY=1` 启动即自动播放「全部歌单」第一首；
         // `SODAM_POPUP=queue` 启动即打开队列抽屉（便于截图核对）。
@@ -1379,28 +1406,153 @@ impl Render for Root {
             .when_some(ui::message::render(self, cx), |this, message| {
                 this.child(message)
             })
-            .when(self.queue_menu.is_some(), |this| {
-                // 透明遮罩：点任何地方都关掉右键菜单；
-                // 菜单本身层级更高（priority 2 > 1），点菜单不会走到这里。
-                this.child(
-                    gpui::deferred(
-                        div()
-                            .id("menu-scrim")
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .size_full()
-                            .occlude()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _event, _window, cx| {
-                                    root.close_queue_menu(cx);
-                                }),
-                            ),
+            .when(
+                self.queue_menu.is_some() || self.track_menu.is_some(),
+                |this| {
+                    // 透明遮罩：点任何地方都关掉右键菜单；
+                    // 菜单本身层级更高（priority 2 > 1），点菜单不会走到这里。
+                    this.child(
+                        gpui::deferred(
+                            div()
+                                .id("menu-scrim")
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .size_full()
+                                .occlude()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|root, _event, _window, cx| {
+                                        root.close_queue_menu(cx);
+                                        root.close_track_menu(cx);
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(|root, _event, _window, cx| {
+                                        root.close_queue_menu(cx);
+                                        root.close_track_menu(cx);
+                                    }),
+                                ),
+                        )
+                        .with_priority(1),
                     )
-                    .with_priority(1),
-                )
-            });
+                },
+            )
+            .when_some(
+                self.track_menu
+                    .as_ref()
+                    .map(|menu| (menu.track.clone(), menu.path.clone(), menu.position)),
+                |this, (track, path, position)| {
+                    let menu_seq = self.track_menu_seq;
+                    let next_fade = self.hovers.get("track-menu-next");
+                    let reveal_fade = self.hovers.get("track-menu-reveal");
+                    let track_for_next = track.clone();
+                    let path_for_reveal = path.clone();
+                    let menu_el = div()
+                        .id("track-menu")
+                        .on_mouse_down(gpui::MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .flex()
+                        .flex_col()
+                        .w(px(210.0))
+                        .p(px(theme::space::XS))
+                        .rounded(px(theme::radius::ROW))
+                        .bg(theme::glass_panel())
+                        .backdrop_blur(px(32.0))
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .px(px(theme::space::MD))
+                                .py(px(theme::space::XS))
+                                .truncate()
+                                .text_size(theme::Text::Tiny.size())
+                                .text_color(theme::text_faint())
+                                .child(track.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("track-menu-next-btn")
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::space::SM))
+                                .h(px(40.0))
+                                .px(px(theme::space::MD))
+                                .rounded(px(theme::radius::ROW))
+                                .cursor_pointer()
+                                .child(ui::motion::hover_layer(
+                                    "track-menu-next",
+                                    next_fade,
+                                    theme::radius::ROW,
+                                    theme::surface_hover(),
+                                ))
+                                .on_hover(Root::hover_listener(cx, "track-menu-next"))
+                                .text_size(theme::Text::Body.size())
+                                .text_color(theme::text())
+                                .on_click(cx.listener(move |root, _event, _window, cx| {
+                                    root.play_next_track(track_for_next.clone(), cx);
+                                }))
+                                .child(
+                                    gpui::svg()
+                                        .path(ui::icons::path("skip-forward"))
+                                        .size(px(theme::ICON_SM))
+                                        .text_color(theme::text_muted()),
+                                )
+                                .child(self.tr("下一首播放")),
+                        )
+                        .child(
+                            div()
+                                .id("track-menu-reveal-btn")
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::space::SM))
+                                .h(px(40.0))
+                                .px(px(theme::space::MD))
+                                .rounded(px(theme::radius::ROW))
+                                .cursor_pointer()
+                                .child(ui::motion::hover_layer(
+                                    "track-menu-reveal",
+                                    reveal_fade,
+                                    theme::radius::ROW,
+                                    theme::surface_hover(),
+                                ))
+                                .on_hover(Root::hover_listener(cx, "track-menu-reveal"))
+                                .text_size(theme::Text::Body.size())
+                                .text_color(theme::text())
+                                .on_click(cx.listener(move |root, _event, _window, cx| {
+                                    root.reveal_track_in_folder(&path_for_reveal, cx);
+                                }))
+                                .child(
+                                    gpui::svg()
+                                        .path(ui::icons::path("folder"))
+                                        .size(px(theme::ICON_SM))
+                                        .text_color(theme::text_muted()),
+                                )
+                                .child(self.tr("在文件夹中显示")),
+                        )
+                        .with_animation(
+                            gpui::ElementId::Name(format!("track-menu-in-{menu_seq}").into()),
+                            ui::motion::standard(ui::motion::duration::MENU_IN),
+                            |this, delta| this.opacity(delta).layer_scale(0.96 + 0.04 * delta),
+                        );
+                    this.child(
+                        gpui::deferred(
+                            gpui::anchored()
+                                .snap_to_window()
+                                .position(gpui::point(position.x, position.y))
+                                .child(menu_el),
+                        )
+                        .with_priority(2),
+                    )
+                },
+            );
         if log_outlet::enabled(LogLevel::Debug, LogTopic::App) {
             let elapsed = frame_started.elapsed().as_millis();
             // 240Hz 的预算是 4.2ms；6ms 已经意味着掉到 166fps 以下。

@@ -117,14 +117,19 @@ impl Root {
         .detach();
 
         let scan_path = PathBuf::from(&target);
-        let scanned = cx.background_spawn(async move { local::scan(&scan_path) });
+        let scanned = cx.background_spawn(async move {
+            let library = local::scan(&scan_path);
+            let fingerprint = local::library_fingerprint(&scan_path);
+            (library, fingerprint)
+        });
         cx.spawn(async move |this, cx| {
-            let library = scanned.await;
+            let (library, fingerprint) = scanned.await;
             let _ = this.update(cx, |root, cx| {
                 // 更新的扫描已启动：这批结果作废。
                 if root.local_scan_generation != generation {
                     return;
                 }
+                root.local_fingerprint = fingerprint;
                 root.local_loading = false;
                 root.local_loading_visible = false;
                 let playlists = library.playlists.len();
@@ -435,6 +440,189 @@ impl Root {
         let tracks: Vec<TrackItem> = results.iter().map(|track| track.to_item()).collect();
         self.play_from(tracks, index, cx);
     }
+
+    /// 后台低频监听音乐文件夹变更：发现增删改后防抖 1.2 秒再自动静默刷新曲库与当前歌词。
+    pub(crate) fn start_library_watcher(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let watch_info = this
+                .update(cx, |root, _cx| {
+                    if root.local_loading {
+                        return None;
+                    }
+                    let folder = root.settings.local_music_folder.trim();
+                    if folder.is_empty() {
+                        return None;
+                    }
+                    Some((PathBuf::from(folder), root.local_fingerprint))
+                })
+                .ok()
+                .flatten();
+            let Some((folder, last_fp)) = watch_info else {
+                continue;
+            };
+            let folder_for_probe = folder.clone();
+            let current_fp = cx
+                .background_spawn(async move { local::library_fingerprint(&folder_for_probe) })
+                .await;
+            if current_fp.is_none() || current_fp == last_fp {
+                continue;
+            }
+            // 防抖 1.2 秒：等待用户复制/重命名文件写完再刷新。
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1200))
+                .await;
+            let folder_for_confirm = folder.clone();
+            let confirmed_fp = cx
+                .background_spawn(async move { local::library_fingerprint(&folder_for_confirm) })
+                .await;
+            if confirmed_fp.is_none() || confirmed_fp == last_fp {
+                continue;
+            }
+            let _ = this.update(cx, |root, cx| {
+                if root.settings.local_music_folder.trim() != folder.to_string_lossy() {
+                    return;
+                }
+                root.scan_local_library(cx);
+                // 若正在播放本地歌曲，顺手重载歌词（用户可能刚修改了同名 .ttml / .lrc）。
+                if let Some(track) = root.queue.current().cloned() {
+                    if let Some(raw_path) = track.id.strip_prefix(local::LOCAL_ID_PREFIX) {
+                        root.request_lyrics(&track, PathBuf::from(raw_path), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 在系统文件管理器中定位并高亮显示音频文件。
+    pub(crate) fn reveal_track_in_folder(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_track_menu(cx);
+        let result = reveal_in_file_manager(path);
+        if let Err(err) = result {
+            let message = self.failure_text("打开文件所在位置失败", &err, "无法打开文件所在文件夹");
+            self.notify_error_once("reveal-in-folder-failed", message);
+        }
+    }
+
+    /// 异步刷新系统音频输出设备列表。
+    pub(crate) fn refresh_output_devices(&mut self, cx: &mut Context<Self>) {
+        let listed = cx.background_spawn(async move { sodam_core::list_output_devices() });
+        cx.spawn(async move |this, cx| {
+            let devices = listed.await;
+            let _ = this.update(cx, |root, cx| {
+                if root.audio_output_devices != devices {
+                    root.audio_output_devices = devices;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 通过系统文件对话框导入 AutoEQ / Equalizer APO `.txt` 参数均衡预设。
+    pub(crate) fn import_autoeq_file(&mut self, cx: &mut Context<Self>) {
+        if !folder_picker_supported() {
+            let message = self.tr("当前平台暂不支持文件选择框导入预设").to_string();
+            self.set_status_text(message);
+            cx.notify();
+            return;
+        }
+        let title = self
+            .tr("导入 AutoEQ / Equalizer APO 预设 (.txt)")
+            .to_string();
+        let picked = cx.background_spawn(async move { pick_autoeq_file_blocking(title) });
+        cx.spawn(async move |this, cx| {
+            let Some(path) = picked.await else {
+                return;
+            };
+            let parsed = cx
+                .background_spawn(async move {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|err| format!("读取文件失败：{err}"))?;
+                    let default_name = path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Custom PEQ".to_string());
+                    sodam_core::eq::parse_autoeq_txt(&default_name, &text)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| match parsed {
+                Ok(profile) => {
+                    let count = profile.bands.len();
+                    let name = profile.name.clone();
+                    root.settings.custom_eq = Some(profile.clone());
+                    root.settings.eq_preset = sodam_core::EqPreset::Custom;
+                    root.engine.set_eq_config(sodam_core::EqConfig {
+                        preset: sodam_core::EqPreset::Custom,
+                        custom: Some(profile),
+                    });
+                    if let Err(err) = root.settings.save() {
+                        let msg = root.failure_text("保存自定义 EQ 预设失败", &err, SAVE_TEXT);
+                        root.notify_error_once("save-custom-eq-failed", msg);
+                    }
+                    root.set_status("已导入 EQ 预设：{}（{} 段）", &[name, count.to_string()]);
+                    cx.notify();
+                }
+                Err(err) => {
+                    log_event(
+                        LogLevel::Warn,
+                        LogTopic::Audio,
+                        "autoeq_import_failed",
+                        &[("detail", err.as_str())],
+                    );
+                    let msg = root
+                        .tr("导入失败：请确认是有效的 AutoEQ / Equalizer APO 文本文件")
+                        .to_string();
+                    root.notify_error_once("autoeq-import-failed", msg);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    let arg = format!("/select,{}", path.display());
+    std::process::Command::new("explorer").arg(arg).spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    let target = path.parent().unwrap_or(path);
+    std::process::Command::new("xdg-open").arg(target).spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn pick_autoeq_file_blocking(title: String) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("AutoEQ / Equalizer APO", &["txt"])
+        .pick_file()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_autoeq_file_blocking(_title: String) -> Option<PathBuf> {
+    None
 }
 
 fn playlist_index(library: &local::LocalLibrary, dir: Option<&std::path::Path>) -> usize {

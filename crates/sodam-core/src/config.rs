@@ -54,6 +54,15 @@ pub struct Settings {
     /// 自动响度均衡是否开启。默认关闭。
     #[serde(default)]
     pub loudness_equalization: bool,
+    /// 耳机参数均衡器（PEQ）预设。默认关闭。
+    #[serde(default)]
+    pub eq_preset: crate::eq::EqPreset,
+    /// 用户导入的自定义 AutoEQ / Equalizer APO 参数曲线。
+    #[serde(default)]
+    pub custom_eq: Option<crate::eq::CustomEqProfile>,
+    /// 指定音频输出设备名称；`None` 或空串表示自动跟随系统默认输出设备。
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
     /// 浅色模式。默认关闭（深色模式）。
     #[serde(default)]
     pub light_mode: bool,
@@ -320,6 +329,9 @@ impl Default for Settings {
             lyrics_translation: true,
             taskbar_player: false,
             loudness_equalization: false,
+            eq_preset: crate::eq::EqPreset::Off,
+            custom_eq: None,
+            audio_output_device: None,
             light_mode: false,
             flowing_background: true,
             flowing_background_global: true,

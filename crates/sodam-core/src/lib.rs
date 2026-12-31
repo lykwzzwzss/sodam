@@ -5,6 +5,7 @@
 pub mod artwork;
 pub mod audio;
 pub mod config;
+pub mod eq;
 pub mod local;
 pub mod log_outlet;
 pub mod loudness;
@@ -15,8 +16,9 @@ pub mod preferences;
 pub mod queue;
 pub mod session;
 
-pub use audio::{PlaybackEngine, PlaybackSnapshot};
+pub use audio::{list_output_devices, PlaybackEngine, PlaybackSnapshot};
 pub use config::Settings;
+pub use eq::{CustomEqProfile, EqConfig, EqPreset};
 pub use log_outlet::{flush_global, LogLevel, LogTopic};
 pub use models::TrackItem;
 pub use queue::{PlayMode, Queue};

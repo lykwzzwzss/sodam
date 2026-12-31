@@ -384,7 +384,12 @@ fn static_cover(path: PathBuf, radius: f32) -> AnyElement {
         .size_full()
         .rounded(px(radius))
         .overflow_hidden()
-        .child(img(path).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            img(path)
+                .size_full()
+                .rounded(px(radius))
+                .object_fit(ObjectFit::Cover),
+        )
         .into_any_element()
 }
 
@@ -413,7 +418,12 @@ fn animated_cover(
                     .layer_scale(scale_from + (scale_to - scale_from) * delta)
             },
         )
-        .child(img(path).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            img(path)
+                .size_full()
+                .rounded(px(radius))
+                .object_fit(ObjectFit::Cover),
+        )
         .into_any_element()
 }
 
