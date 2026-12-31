@@ -21,8 +21,8 @@ use crate::app::{line_progress, lyric_tokens, Root};
 use crate::ui::{icons, motion, theme};
 use sodam_core::log_outlet::{log_event, LogLevel, LogTopic};
 
-/// 播放条显隐的淡入淡出时长：任务栏里的控件要快，250ms 到位。
-const FADE: Duration = Duration::from_millis(250);
+/// 播放条显隐的淡入淡出时长：复用 `motion::duration::TASKBAR_FADE`。
+const FADE: Duration = motion::duration::TASKBAR_FADE;
 /// 封面、按钮与布局间距（逻辑像素）。
 const COVER: f32 = 30.0;
 const CONTROL: f32 = 28.0;
@@ -224,13 +224,10 @@ impl Render for TaskbarPlayerView {
             });
         }
 
-        // 播放中每帧读一次位置：逐字点亮和长句滚动都要跟着走。
-        if self.snapshot.playing {
+        // 播放中且可见时每帧读一次位置：逐字点亮和长句滚动都要跟着走。
+        if self.visible && self.snapshot.playing {
             let next = read_snapshot(self.root.read(cx));
             self.apply(next);
-        }
-
-        if self.snapshot.playing {
             if self.measured_line.as_deref() != Some(self.snapshot.line.as_str()) {
                 self.text_width = measure_text(
                     window,
@@ -247,7 +244,7 @@ impl Render for TaskbarPlayerView {
                 .unwrap_or_default();
             self.scroll = marquee_offset(overflow, elapsed);
             window.request_animation_frame();
-        } else {
+        } else if !self.snapshot.playing {
             self.text_width = 0.0;
             self.measured_line = None;
             self.scroll = 0.0;
@@ -453,11 +450,17 @@ impl TaskbarPlayerView {
             .items_center()
             .justify_center()
             .size(px(CONTROL))
-            .rounded(px(6.0));
+            .rounded(px(theme::radius::ROW));
         if !disabled {
             button = button
                 .cursor_pointer()
-                .child(motion::hover_layer(id, self.hover[slot], 6.0, hover_bg))
+                .child(motion::hover_layer(
+                    id,
+                    self.hover[slot],
+                    theme::radius::ROW,
+                    hover_bg,
+                ))
+                .active(|style| style.layer_scale(0.96))
                 .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                     let fade = &mut this.hover[slot];
                     if fade.hovered != *hovered {

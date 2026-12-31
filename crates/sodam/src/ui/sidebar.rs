@@ -4,7 +4,7 @@
 //! 歌单列表可滚动。
 //!
 //! 选中高亮是一层共享背景：换歌单时从旧行滑到新行（260ms ease-in-out），
-//! 文字/图标颜色与高亮同时开始过渡；悬停底色统一 120ms 淡入淡出。
+//! 文字/图标颜色与高亮同时开始过渡；悬停底色按 `duration::HOVER` / `SIDEBAR_HOVER_OUT` 淡入淡出。
 
 use std::time::Instant;
 
@@ -44,7 +44,18 @@ fn local_nav_row(
                 theme::surface_hover(),
             ))
         })
-        .when(selected, |this| this.bg(theme::surface_selected()))
+        .when(selected, |this| {
+            this.bg(theme::surface_selected()).child(
+                div()
+                    .absolute()
+                    .left(px(2.0))
+                    .top(px((theme::size::NAV_ROW - 18.0) * 0.5))
+                    .w(px(3.0))
+                    .h(px(18.0))
+                    .rounded(px(1.5))
+                    .bg(theme::accent()),
+            )
+        })
         // 始终监听悬停：选中的行不画悬停底色，但状态要保持准确，
         // 否则选中项换走后旧行会残留一层悬停色。
         .on_hover(Root::hover_listener(cx, "nav-local"))
@@ -368,9 +379,11 @@ pub fn render(
     }
     if root.sidebar_selection_visible != visible {
         root.sidebar_selection_visible = visible;
-        if !selection_changed {
+        if !selection_changed || !visible {
             root.set_sidebar_selection_visible(visible, now);
         }
+    } else if selection_changed && !visible {
+        root.set_sidebar_selection_visible(false, now);
     }
     let local_selected = visible;
     let nav_fade = root.hovers.get("nav-local");

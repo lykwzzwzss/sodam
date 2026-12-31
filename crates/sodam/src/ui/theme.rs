@@ -502,12 +502,12 @@ fn light_accent(seed: Rgba) -> Rgba {
 
 /// 警示色。
 pub fn warning() -> Rgba {
-    hex(0xFFB454)
+    lerp_rgba(hex(0xFFB454), hex(0xB86200))
 }
 
 /// 错误色。
 pub fn danger() -> Rgba {
-    hex(0xFF6B70)
+    lerp_rgba(hex(0xFF6B70), hex(0xC62828))
 }
 
 /// 4 组动态流光光斑颜色：有彩色封面时使用 OKLab 拉开色距的四簇封面色，
@@ -607,8 +607,9 @@ pub mod size {
     pub const ROW_ART: f32 = 44.0;
 }
 
-/// 圆角梯度：8 / 12 / 16 / 999。
+/// 圆角梯度：4 / 8 / 12 / 999。
 pub mod radius {
+    pub const ART_SM: f32 = 4.0;
     pub const ART: f32 = 8.0;
     pub const ROW: f32 = 8.0;
     pub const CARD: f32 = 12.0;

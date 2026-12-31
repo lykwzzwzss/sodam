@@ -1,7 +1,7 @@
 //! 全局 message：Ant Design 风格的多条轻提示队列。
 //!
 //! 动效：新提示从右上方 6px 处淡入（200ms），到期/点击后 150ms 淡出再卸载；
-//! 同 key 更新时卡片原位保留，只让文字做 140ms 交叉淡化，不再重复弹出。
+//! 同 key 更新时卡片原位保留，只让文字按 `duration::FOCUS`（180ms）交叉淡化，不再重复弹出。
 
 use std::time::Duration;
 
@@ -245,7 +245,7 @@ pub(crate) fn render(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyEleme
                             };
                             let new = text_style(message.text.clone());
                             match message.previous_text.clone() {
-                                // 同 key 更新：旧文字 140ms 淡出，新文字淡入。
+                                // 同 key 更新：旧文字按 `duration::FOCUS`（180ms）交叉淡化。
                                 Some(previous) => motion::crossfade_text(
                                     &format!("message-text-{id}"),
                                     message.revision,

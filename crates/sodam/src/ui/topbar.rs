@@ -177,7 +177,7 @@ fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
         .items_center()
         .flex_none()
         .w(px(420.0))
-        .h(px(36.0))
+        .h(px(theme::size::CONTROL))
         .px(px(theme::space::MD))
         .rounded(px(theme::radius::CARD))
         .bg(theme::surface_elevated())
@@ -271,13 +271,22 @@ fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
                         theme::surface_hover(),
                     ))
                     .on_hover(Root::hover_listener(cx, "topbar-search-clear"))
+                    .active(|style| style.layer_scale(0.92))
                     .on_click(cx.listener(|root, _event: &ClickEvent, window, cx| {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| {
+                                duration.as_millis() as crate::ui::text_field::Milliseconds
+                            })
+                            .unwrap_or(0);
+                        root.search_field.begin_edit();
                         root.search_field.clear();
+                        root.search_field.end_edit(now);
                         window.focus(&root.search_focus, cx);
                         cx.notify();
                     }))
                     .child(icon("x", 14.0, theme::text_faint()))
-                    // 清除按钮第一次出现：120ms 淡入 + 0.92→1 放大。
+                    // 清除按钮第一次出现：160ms 淡入 + 0.92→1 放大。
                     .with_animation(
                         "search-clear-in",
                         motion::standard(motion::duration::HOVER),
@@ -286,7 +295,7 @@ fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
             )
         });
 
-    // 焦点描边/底色 140ms 过渡：只改绘制样式，不改变布局。
+    // 焦点描边/底色按 `duration::FOCUS`（180ms）过渡：只改绘制样式，不改变布局。
     if focus_seq == 0 {
         search
             .border_color(if focused {

@@ -1,6 +1,6 @@
-//! 歌词：优先读音频文件的内嵌歌词，其次读同名 `.lrc` 侧车文件。
+//! 歌词：优先读同名 `.ttml`（逐字），其次内嵌歌词，最后同名 `.lrc` 侧车文件。
 //!
-//! 支持 LRC 时间轴（`[mm:ss.xx]`、一行多个时间戳、翻译行）与纯文本歌词。
+//! 支持 TTML 逐字时间轴（`<p>` / `<span>` / 翻译）、LRC 时间轴（`[mm:ss.xx]`、一行多个时间戳、翻译行）与纯文本歌词。
 //! 解析只做文本处理，不依赖 UI；同步显示、高亮与点击跳转由应用层负责。
 
 use std::path::Path;
@@ -8,15 +8,30 @@ use std::path::Path;
 use lofty::file::TaggedFileExt;
 use lofty::tag::ItemKey;
 
+/// 逐字歌词中的一个字或词。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyricWord {
+    /// 开始时间（毫秒）。
+    pub start_ms: u64,
+    /// 结束时间（毫秒）。
+    pub end_ms: u64,
+    /// 词文本（含紧随其后的空格）。
+    pub text: String,
+}
+
 /// 一行歌词。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LyricLine {
     /// 毫秒时间戳；纯文本歌词为 `None`。
     pub at_ms: Option<u64>,
+    /// 行结束时间戳（毫秒）；TTML 会提供，普通 LRC 为 `None`。
+    pub end_ms: Option<u64>,
     /// 原文。
     pub text: String,
     /// 翻译（同一时间戳的第二行）。
     pub translation: Option<String>,
+    /// 逐字时间轴（TTML 等增强格式提供）。
+    pub words: Option<Vec<LyricWord>>,
 }
 
 /// 一份歌词。
@@ -53,8 +68,14 @@ impl Lyrics {
     }
 }
 
-/// 读取歌词：内嵌优先，其次同名 `.lrc`。
+/// 读取歌词：同名 `.ttml`（逐字）优先，其次内嵌歌词，最后同名 `.lrc`。
 pub fn load(path: &Path) -> Option<Lyrics> {
+    let ttml_sidecar = path.with_extension("ttml");
+    if let Ok(xml) = std::fs::read_to_string(ttml_sidecar) {
+        if let Some(lyrics) = parse_ttml(&xml) {
+            return Some(lyrics);
+        }
+    }
     if let Some(text) = embedded_lyrics(path) {
         if let Some(lyrics) = parse(&text) {
             return Some(lyrics);
@@ -63,6 +84,248 @@ pub fn load(path: &Path) -> Option<Lyrics> {
     let sidecar = path.with_extension("lrc");
     let text = std::fs::read_to_string(sidecar).ok()?;
     parse(&text)
+}
+
+/// 解析 Apple Music / AMLL 风格的 `.ttml` 逐字歌词。
+pub fn parse_ttml(xml: &str) -> Option<Lyrics> {
+    let xml = xml.trim_start_matches('\u{feff}');
+    let mut lines: Vec<LyricLine> = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_start) = xml[cursor..].find("<p") {
+        let p_start = cursor + rel_start;
+        // 确认标签名是 `<p>` 或 `<p ...>`，避免匹配到 `<param>` 等。
+        let next_ch = xml[p_start + 2..].chars().next();
+        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n' | '/')) {
+            cursor = p_start + 2;
+            continue;
+        }
+        let Some(rel_tag_end) = xml[p_start..].find('>') else {
+            break;
+        };
+        let tag_end = p_start + rel_tag_end;
+        let open_tag = &xml[p_start..=tag_end];
+        if open_tag.ends_with("/>") {
+            cursor = tag_end + 1;
+            continue;
+        }
+        let p_begin = xml_attr(open_tag, "begin").and_then(parse_ttml_time);
+        let p_end = xml_attr(open_tag, "end").and_then(parse_ttml_time);
+
+        let body_start = tag_end + 1;
+        let Some(rel_close) = xml[body_start..].find("</p>") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        let inner = &xml[body_start..body_end];
+        cursor = body_end + 4;
+
+        let mut words: Vec<LyricWord> = Vec::new();
+        let mut translation: Option<String> = None;
+        let mut fallback_text = String::new();
+        let mut sc = 0usize;
+
+        while let Some(sp_rel) = inner[sc..].find("<span") {
+            let sp_start = sc + sp_rel;
+            let between = &inner[sc..sp_start];
+            if words.is_empty() {
+                fallback_text.push_str(&unescape_xml(between));
+            }
+            let Some(sp_tag_rel_end) = inner[sp_start..].find('>') else {
+                break;
+            };
+            let sp_tag_end = sp_start + sp_tag_rel_end;
+            let sp_open = &inner[sp_start..=sp_tag_end];
+            let sp_body_start = sp_tag_end + 1;
+            let Some(sp_close_rel) = inner[sp_body_start..].find("</span>") else {
+                break;
+            };
+            let sp_body_end = sp_body_start + sp_close_rel;
+            let sp_text = unescape_xml(inner[sp_body_start..sp_body_end].trim());
+            sc = sp_body_end + 7;
+
+            if sp_text.is_empty() {
+                continue;
+            }
+            let role = xml_attr(sp_open, "ttm:role").or_else(|| xml_attr(sp_open, "role"));
+            if role == Some("x-translation") {
+                if translation.is_none() {
+                    translation = Some(sp_text);
+                }
+                continue;
+            }
+            if !words.is_empty()
+                && between.contains(' ')
+                && !words.last().is_some_and(|w| w.text.ends_with(' '))
+            {
+                let prev_is_latin = words
+                    .last()
+                    .and_then(|w| w.text.chars().last())
+                    .is_some_and(|ch| ch.is_ascii());
+                let next_is_latin = sp_text.chars().next().is_some_and(|ch| ch.is_ascii());
+                if prev_is_latin && next_is_latin {
+                    if let Some(last) = words.last_mut() {
+                        last.text.push(' ');
+                    }
+                }
+            }
+            let ws = xml_attr(sp_open, "begin").and_then(parse_ttml_time);
+            let we = xml_attr(sp_open, "end").and_then(parse_ttml_time);
+            if let (Some(start_ms), Some(end_ms)) = (ws, we) {
+                words.push(LyricWord {
+                    start_ms,
+                    end_ms: end_ms.max(start_ms),
+                    text: sp_text,
+                });
+            } else {
+                fallback_text.push_str(&sp_text);
+            }
+        }
+        if words.is_empty() {
+            fallback_text.push_str(&unescape_xml(&inner[sc..]));
+        }
+
+        let (text, line_words, at_ms, end_ms) = if !words.is_empty() {
+            let joined: String = words.iter().map(|w| w.text.as_str()).collect();
+            let text = joined.trim().to_string();
+            let first = words[0].start_ms;
+            let last = words.last().map(|w| w.end_ms).unwrap_or(first);
+            (
+                text,
+                Some(words),
+                p_begin.or(Some(first)),
+                p_end.or(Some(last)),
+            )
+        } else {
+            let text = fallback_text.trim().to_string();
+            (text, None, p_begin, p_end)
+        };
+
+        if text.is_empty() {
+            continue;
+        }
+        lines.push(LyricLine {
+            at_ms,
+            end_ms,
+            text,
+            translation,
+            words: line_words,
+        });
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let synced = lines.iter().any(|l| l.at_ms.is_some());
+    if synced {
+        lines.sort_by_key(|l| l.at_ms.unwrap_or(u64::MAX));
+    }
+    Some(Lyrics { lines, synced })
+}
+
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = tag;
+    while let Some(pos) = rest.find(name) {
+        let before_ok = pos == 0
+            || rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let after = &rest[pos + name.len()..];
+        if before_ok {
+            if let Some(after_eq) = after.trim_start().strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                let quote = after_eq.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let val_start = 1;
+                    let val_end = after_eq[val_start..].find(quote)?;
+                    return Some(&after_eq[val_start..val_start + val_end]);
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn parse_ttml_time(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if let Some(secs) = raw.strip_suffix('s') {
+        let s: f64 = secs.trim().parse().ok()?;
+        if !s.is_finite() || s < 0.0 {
+            return None;
+        }
+        return Some((s * 1000.0).round() as u64);
+    }
+    let mut parts = raw.split(':');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next();
+    match third {
+        Some(sec_str) => {
+            let h: u64 = first.trim().parse().ok()?;
+            let m: u64 = second.trim().parse().ok()?;
+            let s: f64 = sec_str.trim().parse().ok()?;
+            if !s.is_finite() || s < 0.0 {
+                return None;
+            }
+            let ms = (s * 1000.0).round().max(0.0) as u64;
+            Some(
+                h.saturating_mul(3_600_000)
+                    .saturating_add(m.saturating_mul(60_000))
+                    .saturating_add(ms),
+            )
+        }
+        None => {
+            let m: u64 = first.trim().parse().ok()?;
+            let s: f64 = second.trim().parse().ok()?;
+            if !s.is_finite() || s < 0.0 {
+                return None;
+            }
+            let ms = (s * 1000.0).round().max(0.0) as u64;
+            Some(m.saturating_mul(60_000).saturating_add(ms))
+        }
+    }
+}
+
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn embedded_lyrics(path: &Path) -> Option<String> {
@@ -113,8 +376,10 @@ pub fn parse(text: &str) -> Option<Lyrics> {
         for timestamp in timestamps {
             timed.push(LyricLine {
                 at_ms: Some(timestamp),
+                end_ms: None,
                 text: text.clone(),
                 translation: translation.clone(),
+                words: None,
             });
         }
     }
@@ -126,8 +391,10 @@ pub fn parse(text: &str) -> Option<Lyrics> {
             .map(|text| {
                 let mut line = LyricLine {
                     at_ms: None,
+                    end_ms: None,
                     text,
                     translation: None,
+                    words: None,
                 };
                 split_inline_translation(&mut line);
                 line
@@ -410,7 +677,8 @@ fn parse_timestamp(tag: &str) -> Option<u64> {
     if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
         return None;
     }
-    Some(minutes.saturating_mul(60_000) + (seconds * 1000.0).round() as u64)
+    let ms = (seconds * 1000.0).round().clamp(0.0, 60_000.0) as u64;
+    Some(minutes.saturating_mul(60_000).saturating_add(ms))
 }
 
 fn meta_offset(line: &str) -> Option<i64> {
@@ -570,6 +838,15 @@ mod tests {
     }
 
     #[test]
+    fn huge_minute_timestamp_saturates_without_overflow() {
+        let lyrics = parse("[999999999999999:01.00]lyric\n").expect("歌词");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].at_ms, Some(u64::MAX));
+        assert_eq!(lyrics.lines[0].text, "lyric");
+    }
+
+    #[test]
     fn empty_or_metadata_only_returns_none() {
         assert!(parse("").is_none());
         assert!(parse("[ti:标题]\n[ar:歌手]\n").is_none());
@@ -587,6 +864,57 @@ mod tests {
         let parsed = load(&dir.join("song.flac")).expect("应回退到侧车");
         assert_eq!(parsed.lines[0].text, "侧车歌词");
         assert_eq!(parsed.lines[0].at_ms, Some(2000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ttml_word_timing_and_translation() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word" xml:lang="en">
+  <body dur="00:05.000">
+    <div begin="00:01.000" end="00:05.000">
+      <p begin="00:01.000" end="00:03.200" ttm:agent="v1">
+        <span begin="00:01.000" end="00:01.600">What&apos;s</span> <span begin="00:01.600" end="00:02.100">the</span> <span begin="00:02.100" end="00:03.200">trick</span>
+        <span ttm:role="x-translation" xml:lang="zh">诀窍是什么</span>
+      </p>
+      <p begin="00:03.500" end="00:04.500" ttm:agent="v1">
+        <span begin="00:03.500" end="00:04.000">你</span>
+        <span begin="00:04.000" end="00:04.500">好</span>
+      </p>
+    </div>
+  </body>
+</tt>"#;
+        let parsed = parse_ttml(xml).expect("TTML");
+        assert!(parsed.synced);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "What's the trick");
+        assert_eq!(parsed.lines[0].at_ms, Some(1000));
+        assert_eq!(parsed.lines[0].end_ms, Some(3200));
+        assert_eq!(parsed.lines[0].translation.as_deref(), Some("诀窍是什么"));
+        let words0 = parsed.lines[0].words.as_ref().expect("words");
+        assert_eq!(words0.len(), 3);
+        assert_eq!(words0[0].text, "What's ");
+        assert_eq!(words0[0].start_ms, 1000);
+        assert_eq!(words0[0].end_ms, 1600);
+        assert_eq!(words0[2].text, "trick");
+        assert_eq!(parsed.lines[1].text, "你好");
+        assert_eq!(parsed.lines[1].words.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sidecar_ttml_takes_priority_over_lrc() {
+        let dir = std::env::temp_dir().join(format!("sodam-ttml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        std::fs::write(dir.join("song.lrc"), "[00:01.00]普通LRC\n").expect("写 lrc");
+        std::fs::write(
+            dir.join("song.ttml"),
+            r#"<tt><body><div><p begin="00:01.000" end="00:02.000"><span begin="00:01.000" end="00:01.500">逐</span><span begin="00:01.500" end="00:02.000">字</span></p></div></body></tt>"#,
+        )
+        .expect("写 ttml");
+        let parsed = load(&dir.join("song.flac")).expect("应优先读 ttml");
+        assert_eq!(parsed.lines[0].text, "逐字");
+        assert!(parsed.lines[0].words.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -87,6 +87,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     theme::text_muted()
                 })
                 .cursor_pointer()
+                .active(|style| style.layer_scale(0.96))
                 .when(!selected, |this| {
                     this.hover(|style| style.bg(theme::surface_hover()).text_color(theme::text()))
                 })
@@ -122,9 +123,10 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 .child(setting_row(
                     root.tr("全局应用流光"),
                     root.tr("开启后全界面共用流动光效，关闭时仅在歌词播放页展示"),
-                    toggle_switch(
+                    toggle_switch_with_state(
                         "settings-flowing-global",
                         flowing_background_global,
+                        flowing_background,
                         cx,
                         |root, cx| {
                             root.settings.flowing_background_global =
@@ -148,8 +150,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         lang_auto,
                         cx,
                         |root, cx| {
-                            root.settings.language = "auto".to_string();
-                            save_settings(root, cx);
+                            set_language(root, "auto", cx);
                         },
                     ))
                     .child(choice_pill(
@@ -158,8 +159,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         lang_zh,
                         cx,
                         |root, cx| {
-                            root.settings.language = "zh".to_string();
-                            save_settings(root, cx);
+                            set_language(root, "zh", cx);
                         },
                     ))
                     .child(choice_pill(
@@ -168,8 +168,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                         lang_en,
                         cx,
                         |root, cx| {
-                            root.settings.language = "en".to_string();
-                            save_settings(root, cx);
+                            set_language(root, "en", cx);
                         },
                     ))
                     .into_any_element(),
@@ -447,21 +446,27 @@ fn choice_pill(
 ) -> AnyElement {
     div()
         .id(id)
+        .h(px(30.0))
         .px(px(theme::space::MD))
-        .py(px(6.0))
-        .rounded(px(theme::radius::ROW))
+        .flex()
+        .items_center()
+        .rounded(px(theme::radius::PILL))
+        .border_1()
         .cursor_pointer()
+        .active(|style| style.layer_scale(0.96))
         .text_size(theme::Text::Small.size())
         .when(active, |this| {
             let (background, text) = theme::selected_choice();
             this.bg(background)
+                .border_color(theme::accent())
                 .text_color(text)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
         })
         .when(!active, |this| {
-            this.bg(theme::surface_hover())
+            this.bg(theme::surface_elevated())
+                .border_color(theme::border())
                 .text_color(theme::text_muted())
-                .hover(|style| style.text_color(theme::text()))
+                .hover(|style| style.bg(theme::surface_hover()).text_color(theme::text()))
         })
         .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
             on_click(root, cx);
@@ -476,9 +481,19 @@ fn toggle_switch(
     cx: &mut Context<Root>,
     on_click: impl Fn(&mut Root, &mut Context<Root>) + 'static,
 ) -> AnyElement {
+    toggle_switch_with_state(id, enabled, true, cx, on_click)
+}
+
+fn toggle_switch_with_state(
+    id: &'static str,
+    enabled: bool,
+    interactive: bool,
+    cx: &mut Context<Root>,
+    on_click: impl Fn(&mut Root, &mut Context<Root>) + 'static,
+) -> AnyElement {
     div()
         .id(id)
-        .focusable()
+        .when(interactive, |this| this.focusable().cursor_pointer())
         .flex()
         .flex_none()
         .items_center()
@@ -492,10 +507,11 @@ fn toggle_switch(
         } else {
             theme::switch_off_track()
         })
-        .cursor_pointer()
-        .active(|style| style.layer_scale(0.96))
+        .when(interactive, |this| {
+            this.active(|style| style.layer_scale(0.96))
+                .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| on_click(root, cx)))
+        })
         .child(div().size(px(16.0)).rounded_full().bg(theme::hex(0xFFFFFF)))
-        .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| on_click(root, cx)))
         .into_any_element()
 }
 
@@ -574,7 +590,7 @@ fn typography_slider(field: FontSlider, root: &Root, cx: &mut Context<Root>) -> 
                         .w(px(WIDTH - THUMB))
                         .h(px(4.0))
                         .rounded_full()
-                        .bg(theme::surface_selected()),
+                        .bg(theme::surface_hover()),
                 )
                 .child(
                     div()
@@ -584,7 +600,7 @@ fn typography_slider(field: FontSlider, root: &Root, cx: &mut Context<Root>) -> 
                         .w(px(fill))
                         .h(px(4.0))
                         .rounded_full()
-                        .bg(theme::accent()),
+                        .bg(theme::progress_fill()),
                 )
                 .child(
                     div()
@@ -685,10 +701,13 @@ fn action_button(
         .py(px(6.0))
         .rounded(px(theme::radius::ROW))
         .bg(theme::surface_hover())
+        .border_1()
+        .border_color(theme::border())
         .text_size(theme::Text::Small.size())
         .text_color(theme::text())
         .cursor_pointer()
-        .hover(|style| style.bg(theme::border()))
+        .hover(|style| style.bg(theme::surface_selected()))
+        .active(|style| style.layer_scale(0.96))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             on_click(root, window, cx);
@@ -709,6 +728,17 @@ fn key_badge(text: &str) -> AnyElement {
         .text_color(theme::text_muted())
         .child(text.to_string())
         .into_any_element()
+}
+
+fn set_language(root: &mut Root, key: &str, cx: &mut Context<Root>) {
+    root.settings.language = key.to_string();
+    root.language = match crate::ui::i18n::Language::from_key(key) {
+        Some(crate::ui::i18n::Language::System) | None => {
+            crate::ui::i18n::Language::system_locale()
+        }
+        Some(language) => language,
+    };
+    save_settings(root, cx);
 }
 
 fn save_settings(root: &mut Root, cx: &mut Context<Root>) {

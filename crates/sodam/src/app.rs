@@ -9,7 +9,13 @@ mod lyrics_actions;
 #[path = "app_theme.rs"]
 mod theme_actions;
 
-pub(crate) use lyrics_actions::{line_progress, lyric_tokens, LyricToken};
+#[cfg(debug_assertions)]
+pub(crate) use lyrics_actions::apply_lyrics_offset;
+#[cfg(not(debug_assertions))]
+pub(crate) use lyrics_actions::WORD_AUDIO_LATENCY_MS;
+pub(crate) use lyrics_actions::{
+    line_progress, lyric_tokens, word_span_linear, word_span_progress, LyricToken,
+};
 
 use gpui::prelude::*;
 use gpui::{div, px, AnimationExt, Context, Decorations, FocusHandle, Render, Window};
@@ -320,6 +326,11 @@ pub struct Root {
     pub(crate) search_hover: ui::motion::RowHover,
     pub(crate) queue_hover: ui::motion::RowHover,
     pub(crate) lyrics_hover: ui::motion::RowHover,
+    /// 调试构建专用：逐字/行级歌词延迟补偿（毫秒，正值延后高亮，负值提前高亮）。
+    #[cfg(debug_assertions)]
+    pub(crate) lyrics_debug_offset_ms: i64,
+    #[cfg(debug_assertions)]
+    pub(crate) lyrics_debug_track_left: Option<f32>,
     /// 搜索框上一次渲染时的查询词：结果集变化后重置悬停行，避免高亮错位。
     pub(crate) search_hover_query: Option<String>,
     /// 曲目文字（标题/歌手/专辑）的交叉淡化状态。
@@ -618,6 +629,10 @@ impl Root {
             search_hover: ui::motion::RowHover::default(),
             queue_hover: ui::motion::RowHover::default(),
             lyrics_hover: ui::motion::RowHover::default(),
+            #[cfg(debug_assertions)]
+            lyrics_debug_offset_ms: 0,
+            #[cfg(debug_assertions)]
+            lyrics_debug_track_left: None,
             search_hover_query: None,
             track_text_shown: None,
             track_text_swap: None,
@@ -1025,31 +1040,33 @@ impl Root {
         }
     }
 
-    /// 心跳拿到新快照时校准插值锚点；保证显示位置单调、不因快照滞后往回跳。
+    /// 心跳拿到新快照时校准插值锚点：以快照带采集时刻外推后的真实位置为目标平滑收敛，
+    /// 既消除过期快照带来的整体滞后，又避免进度条和歌词出现可见回跳。
     pub(crate) fn observe_progress(&mut self, snapshot: &sodam_core::PlaybackSnapshot) {
         let now = std::time::Instant::now();
+        let estimated = snapshot.interpolated_position_seconds(now);
         if !snapshot.playing || snapshot.track_id.is_empty() {
             self.progress_anchor_at = now;
-            self.progress_anchor_seconds = snapshot.position_seconds;
+            self.progress_anchor_seconds = estimated;
             self.progress_anchor_track = snapshot.track_id.clone();
             return;
         }
         if self.progress_anchor_track != snapshot.track_id {
             self.progress_anchor_track = snapshot.track_id.clone();
-            self.progress_anchor_seconds = snapshot.position_seconds;
+            self.progress_anchor_seconds = estimated;
             self.progress_anchor_at = now;
             return;
         }
         let displayed =
             self.progress_anchor_seconds + self.progress_anchor_at.elapsed().as_secs_f64();
-        if (snapshot.position_seconds - displayed).abs() > 0.35 {
+        let diff = estimated - displayed;
+        if diff.abs() > 0.35 {
             // seek 或快照跳变：直接对齐。
-            self.progress_anchor_seconds = snapshot.position_seconds;
+            self.progress_anchor_seconds = estimated;
             self.progress_anchor_at = now;
-        } else if snapshot.position_seconds > self.progress_anchor_seconds {
-            // 快照追上来了：以「已经显示到的位置」和快照的较大值为新锚点，
-            // 避免进度条在每次心跳时回退一小格。
-            self.progress_anchor_seconds = displayed.max(snapshot.position_seconds);
+        } else if diff.abs() > 0.005 {
+            // 平滑向带时间戳的真实位置收敛（不再用 max 单向锁死领先）。
+            self.progress_anchor_seconds = (displayed + diff * 0.35).max(0.0);
             self.progress_anchor_at = now;
         }
     }
@@ -1057,8 +1074,9 @@ impl Root {
     /// 切歌/seek 后重置插值锚点。
     pub(crate) fn reset_progress_anchor(&mut self) {
         let snapshot = self.engine.snapshot();
-        self.progress_anchor_at = std::time::Instant::now();
-        self.progress_anchor_seconds = snapshot.position_seconds;
+        let now = std::time::Instant::now();
+        self.progress_anchor_at = now;
+        self.progress_anchor_seconds = snapshot.interpolated_position_seconds(now);
         self.progress_anchor_track = snapshot.track_id.clone();
     }
 
@@ -1240,8 +1258,8 @@ impl Render for Root {
         self.step_scroll_anims(window);
         self.sync_now_playing(window);
         if self.player_view_open {
-            self.sync_lyrics_position(cx);
-            self.tick_lyrics_center(window, cx);
+            self.update_lyrics_position();
+            self.tick_lyrics_center(window);
             if let Some((at, _)) = self.lyrics_scroll_stagger {
                 if std::time::Instant::now().duration_since(at).as_secs_f32() >= 0.85 {
                     self.lyrics_scroll_stagger = None;
@@ -1249,6 +1267,10 @@ impl Render for Root {
                     window.request_animation_frame();
                 }
             }
+        } else if self.lyrics_scroll_stagger.is_some_and(|(at, _)| {
+            std::time::Instant::now().duration_since(at).as_secs_f32() >= 0.85
+        }) {
+            self.lyrics_scroll_stagger = None;
         }
         let playing = self.engine.snapshot().playing;
         let now = std::time::Instant::now();

@@ -15,7 +15,9 @@ use gpui::{
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Window,
 };
 
-use crate::app::{line_progress, lyric_tokens, LyricToken, Root};
+use crate::app::{
+    line_progress, lyric_tokens, word_span_linear, word_span_progress, LyricToken, Root,
+};
 use crate::ui::{icons, motion, theme};
 use sodam_core::lyrics::Lyrics;
 
@@ -109,7 +111,7 @@ pub(crate) fn player_view(root: &mut Root, window: &Window, cx: &mut Context<Roo
                 swap.direction,
             )
         });
-    // 大封面双层交叉淡化：旧封面保持显示，新封面 280ms 淡入 + 0.985→1 放大。
+    // 大封面双层交叉淡化：旧封面保持显示，新封面按 `duration::COVER`（420ms）淡入 + 0.985→1 放大。
     let cover = root.now_playing_cover();
     root.page_cover_fade.update(cover);
     let cover_placeholder = div()
@@ -255,6 +257,10 @@ struct LyricTextLine {
     text: gpui::SharedString,
     width: f32,
     tokens: Vec<LyricToken>,
+    /// 与 `tokens` 一一对应的真实 `(start_ms, end_ms)`（仅逐字 `.ttml` 行提供）。
+    token_times: Option<Vec<(u64, u64)>>,
+    /// 与 `tokens` 一一对应的累计前缀整形像素宽度（仅逐字 `.ttml` 行提供，消除宽窄字母错位）。
+    token_ends: Option<Vec<f32>>,
 }
 
 /// 歌词移动较慢，设备像素取整会让列表在减速时一格一格跳。
@@ -372,6 +378,18 @@ impl LyricsLayout {
         let mut rows = Vec::with_capacity(lyrics.lines.len());
         let mut offset = 0.0;
         for line in &lyrics.lines {
+            let word_chars: Option<Vec<(u64, u64)>> = line.words.as_deref().and_then(|words| {
+                let mut out = Vec::new();
+                for w in words {
+                    let non_ws = w.text.chars().filter(|ch| !ch.is_whitespace()).count();
+                    for _ in 0..non_ws {
+                        out.push((w.start_ms, w.end_ms));
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            });
+            let mut word_cursor = 0usize;
+
             let english_tokens = split_overlong(lyric_tokens(&line.text), available, |text| {
                 measure(text, active_size, active_weight)
             });
@@ -383,10 +401,39 @@ impl LyricsLayout {
                 .map(|range| {
                     let tokens = english_tokens[range].to_vec();
                     let text: String = tokens.iter().map(|token| token.text.as_str()).collect();
+                    let line_width = measure(&text, active_size, active_weight);
+                    let (token_times, token_ends) = if let Some(ref wc) = word_chars {
+                        let mut times = Vec::with_capacity(tokens.len());
+                        let mut ends = Vec::with_capacity(tokens.len());
+                        let mut byte_end = 0usize;
+                        for token in &tokens {
+                            let n_chars =
+                                token.text.chars().filter(|ch| !ch.is_whitespace()).count();
+                            let span = if n_chars > 0 && word_cursor < wc.len() {
+                                let start_idx = word_cursor;
+                                let end_idx = (word_cursor + n_chars).min(wc.len());
+                                word_cursor = end_idx;
+                                (wc[start_idx].0, wc[end_idx - 1].1)
+                            } else if word_cursor > 0 && word_cursor <= wc.len() {
+                                let prev = wc[word_cursor - 1];
+                                (prev.1, prev.1)
+                            } else {
+                                (wc[0].0, wc[0].0)
+                            };
+                            times.push(span);
+                            byte_end += token.text.len();
+                            ends.push(measure(&text[..byte_end], active_size, active_weight));
+                        }
+                        (Some(times), Some(ends))
+                    } else {
+                        (None, None)
+                    };
                     LyricTextLine {
-                        width: measure(&text, active_size, active_weight),
+                        width: line_width,
                         text: text.into(),
                         tokens,
+                        token_times,
+                        token_ends,
                     }
                 })
                 .collect();
@@ -548,15 +595,19 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
         .map(|at| motion::progress(at, motion::duration::LYRIC_OUT))
         .unwrap_or(1.0);
     let in_growth = root.lyrics_switch_at.map_or(1.0, |at| {
-        gpui::ease_out_quint()(motion::progress(at, motion::duration::LYRIC))
+        motion::ease_in_out_cubic(motion::progress(at, motion::duration::LYRIC))
     });
-    let out_growth = prev_growth * (1.0 - gpui::ease_out_quint()(out_t));
+    let out_growth = prev_growth * (1.0 - motion::ease_in_out_cubic(out_t));
     // 旧行只在换行后的退场窗口里保留「已唱完」样式；超时后切回普通样式，
     // 否则上一行会一直保持白色加粗，和上下文的层级对不上。
     let switch_recent = root
         .lyrics_switch_at
         .is_some_and(|at| at.elapsed() < motion::duration::LYRIC_OUT);
-    let position_ms = (root.display_position_seconds().max(0.0) * 1000.0).round() as u64;
+    let raw_position_ms = (root.display_position_seconds().max(0.0) * 1000.0).round() as u64;
+    #[cfg(debug_assertions)]
+    let position_ms = crate::app::apply_lyrics_offset(raw_position_ms, root.lyrics_debug_offset_ms);
+    #[cfg(not(debug_assertions))]
+    let position_ms = raw_position_ms.saturating_sub(crate::app::WORD_AUDIO_LATENCY_MS);
     let pending_color = theme::lyrics_pending();
     let inactive_color = theme::lyrics_inactive();
     let sung_color = theme::lyrics_sung();
@@ -582,235 +633,262 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
     // 锚点是英文文本块中心：内容顶部留半个视口，目标偏移就是 `offsets + 英文块中心`。
     let pad = viewport_h * 0.5;
 
-    let rows = layout
+    // 视口裁剪（虚拟化）：只构建可见区域 ± 上下缓冲 240px 内的歌词行，
+    // 用顶部/底部占位 div 维持精确的总滚动高度，240Hz 下大幅降低每帧 CPU 重建与布局开销。
+    const OVERSCAN: f32 = 240.0;
+    let total_h = layout
         .rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let is_active = synced && active == Some(index);
-            let was_active = synced && prev_active == Some(index) && switch_recent;
-            let active_weight = if is_active {
-                in_growth
-            } else if was_active {
-                out_growth
-            } else {
-                0.0
-            };
-            let distance = active.map(|active| active.abs_diff(index));
-            let depth = distance.unwrap_or(0).min(5) as f32;
-            let previous_depth =
-                prev_active.map_or(depth, |prev| prev.abs_diff(index).min(5) as f32);
-            let depth =
-                previous_depth + (depth - previous_depth) * motion::ease_in_out_cubic(out_t);
-            let row_top = pad + row.offset - scroll_top;
-            let visible = row_top + row.height > 0.0 && row_top < viewport_h;
-            // 提前处理视口边缘的行，避免刚进入淡出区域就切换文字光栅。
-            let near_view = row_top + row.height > -row.height && row_top < viewport_h + row.height;
-            let shift = match (stagger, active, distance) {
-                (Some((elapsed, delta)), Some(active), Some(distance @ 1..=6)) => {
-                    let max_shift = row.height * 0.72;
-                    stagger_offset(elapsed, delta, index > active, distance)
-                        .clamp(-max_shift, max_shift)
-                }
-                _ => 0.0,
-            };
-            let center = row_top + row.height * 0.5 + shift - pad;
-            let (scale, inset, curve) = if lyrics_3d {
-                lyric_perspective(center, pad)
-            } else {
-                (1.0, 0.0, 0.0)
-            };
+        .last()
+        .map(|row| row.offset + row.height)
+        .unwrap_or(0.0);
+    let mut visible_start = None::<usize>;
+    let mut visible_end = 0usize;
+    let mut rows = Vec::new();
+    for (index, row) in layout.rows.iter().enumerate() {
+        let row_top = pad + row.offset - scroll_top;
+        let is_active = synced && active == Some(index);
+        let was_active = synced && prev_active == Some(index) && switch_recent;
+        let in_cull = row_top + row.height >= -OVERSCAN && row_top <= viewport_h + OVERSCAN;
+        if !in_cull {
+            continue;
+        }
+        visible_start.get_or_insert(index);
+        visible_end = index + 1;
+        let active_weight = if is_active {
+            in_growth
+        } else if was_active {
+            out_growth
+        } else {
+            0.0
+        };
+        let distance = active.map(|active| active.abs_diff(index));
+        let depth = distance.unwrap_or(0).min(5) as f32;
+        let previous_depth = prev_active.map_or(depth, |prev| prev.abs_diff(index).min(5) as f32);
+        let depth = previous_depth + (depth - previous_depth) * motion::ease_in_out_cubic(out_t);
+        let visible = row_top + row.height > 0.0 && row_top < viewport_h;
+        // 提前处理视口边缘的行，避免刚进入淡出区域就切换文字光栅。
+        let near_view = row_top + row.height > -row.height && row_top < viewport_h + row.height;
+        let shift = match (stagger, active, distance) {
+            (Some((elapsed, delta)), Some(active), Some(distance)) if distance > 0 => {
+                let max_shift = row.height * 0.65;
+                stagger_offset(elapsed, delta, index > active, distance)
+                    .clamp(-max_shift, max_shift)
+            }
+            _ => 0.0,
+        };
+        let center = row_top + row.height * 0.5 + shift - pad;
+        let (scale, inset, curve) = if lyrics_3d {
+            lyric_perspective(center, pad)
+        } else {
+            (1.0, 0.0, 0.0)
+        };
 
-            // 刚唱完的行保留整行点亮，
-            // 跟着退场动画缩小，并渐变到普通歌词颜色。
-            let english = if is_active {
-                let wipe = line_progress(&lyrics, index, position_ms);
-                let render = if continuous_sweep {
-                    english_wipe
-                } else {
-                    english_word_highlight
-                };
-                render(
-                    &row.english,
-                    wipe,
-                    pending_color,
-                    sung_color,
-                    typo.english_line_h(),
-                )
-            } else if was_active {
-                english_plain(
-                    &row.english,
-                    motion::mix_rgba(sung_color, inactive_color, out_t),
-                    typo.english_line_h(),
-                )
+        // 刚唱完的行保留整行点亮，
+        // 跟着退场动画缩小，并渐变到普通歌词颜色。
+        let english = if is_active {
+            let wipe = line_progress(&lyrics, index, position_ms);
+            let render = if continuous_sweep {
+                english_wipe
             } else {
-                english_plain(&row.english, inactive_color, typo.english_line_h())
+                english_word_highlight
             };
+            render(
+                &row.english,
+                wipe,
+                position_ms,
+                pending_color,
+                sung_color,
+                typo.english_line_h(),
+            )
+        } else if was_active {
+            english_plain(
+                &row.english,
+                motion::mix_rgba(sung_color, inactive_color, out_t),
+                typo.english_line_h(),
+            )
+        } else {
+            english_plain(&row.english, inactive_color, typo.english_line_h())
+        };
 
-            // 视口附近始终使用同一字号排版，避免缩放结束后换到另一套字宽和基线。
-            let base_scale = typo.base_size() / typo.active_size();
-            let same_raster = is_active || was_active || near_view;
-            let main = div()
+        // 视口附近统一用 `active_size` + `layer_scale`，避免在退场结束（290ms）那帧切回
+        // `base_size` 时因字高/基线差异出现末尾 1–2px 上下跳动。
+        let base_scale = typo.base_size() / typo.active_size();
+        let same_raster = is_active || was_active || near_view;
+        let main = div()
+            .w_full()
+            .h(px(row.english_h))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .text_size(px(if same_raster {
+                typo.active_size()
+            } else {
+                typo.base_size()
+            }))
+            .font_weight(typo.weight())
+            .child(english)
+            .when(same_raster, |this| {
+                this.layer_scale_origin(gpui::point(0.0, 0.5))
+                    .layer_scale(base_scale + (1.0 - base_scale) * active_weight)
+            });
+
+        // 译文固定占英文块下方：始终保留占位，开关只改透明度和 4px 位移，
+        // 英文位置与整块滚动都不动。
+        let translation = if has_translation {
+            let color = translation_color(is_active, was_active, distance, translation_t);
+            let mut block = div()
                 .w_full()
-                .h(px(row.english_h))
+                .h(px(row.translation_h))
                 .flex()
                 .flex_col()
                 .justify_center()
-                .text_size(px(if same_raster {
-                    typo.active_size()
-                } else {
-                    typo.base_size()
-                }))
-                .font_weight(typo.weight())
-                .child(english)
-                .when(same_raster, |this| {
-                    this.layer_scale_origin(gpui::point(0.0, 0.5))
-                        .layer_scale(base_scale + (1.0 - base_scale) * active_weight)
-                });
-
-            // 译文固定占英文块下方：始终保留占位，开关只改透明度和 4px 位移，
-            // 英文位置与整块滚动都不动。
-            let translation = if has_translation {
-                let color = translation_color(is_active, was_active, distance, translation_t);
-                let mut block = div()
-                    .w_full()
-                    .h(px(row.translation_h))
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .text_size(px(typo.translation_size()))
-                    .font_weight(gpui::FontWeight::NORMAL);
-                for text in &row.translation {
-                    block = block.child(
-                        div()
-                            .w_full()
-                            .h(px(typo.translation_line_h()))
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .text_color(color)
-                            .child(text.clone()),
-                    );
-                }
-                let node = if toggle_seq == 0 {
-                    block.opacity(toggle_target).into_any_element()
-                } else {
-                    block
-                        .with_animation(
-                            gpui::ElementId::Name(
-                                format!("lyric-translation-{toggle_seq}-{index}").into(),
-                            ),
-                            motion::soft(motion::duration::LYRIC_TRANSLATION_TOGGLE),
-                            move |this, delta| {
-                                let top_from = (1.0 - toggle_from) * TRANSLATION_SHIFT;
-                                let top_to = if toggle_target > 0.5 {
-                                    0.0
-                                } else {
-                                    TRANSLATION_SHIFT
-                                };
-                                this.opacity(toggle_from + (toggle_target - toggle_from) * delta)
-                                    .top(px(top_from + (top_to - top_from) * delta))
-                            },
-                        )
-                        .into_any_element()
-                };
-                Some(node)
-            } else {
-                None
-            };
-
-            let mut content = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(LYRIC_BLOCK_GAP))
-                .child(main);
-            if let Some(translation) = translation {
-                content = content.child(translation);
+                .text_size(px(typo.translation_size()))
+                .font_weight(gpui::FontWeight::NORMAL);
+            for text in &row.translation {
+                block = block.child(
+                    div()
+                        .w_full()
+                        .h(px(typo.translation_line_h()))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .text_color(color)
+                        .child(text.clone()),
+                );
             }
-
-            let fade = match distance {
-                None | Some(0) => 1.0,
-                _ if reading || hover_state.current == Some(index) => 0.96,
-                Some(1) => 0.94,
-                Some(2) => 0.78,
-                _ => 0.62,
+            let node = if toggle_seq == 0 {
+                block.opacity(toggle_target).into_any_element()
+            } else {
+                block
+                    .with_animation(
+                        gpui::ElementId::Name(
+                            format!("lyric-translation-{toggle_seq}-{index}").into(),
+                        ),
+                        motion::soft(motion::duration::LYRIC_TRANSLATION_TOGGLE),
+                        move |this, delta| {
+                            let top_from = (1.0 - toggle_from) * TRANSLATION_SHIFT;
+                            let top_to = if toggle_target > 0.5 {
+                                0.0
+                            } else {
+                                TRANSLATION_SHIFT
+                            };
+                            this.opacity(toggle_from + (toggle_target - toggle_from) * delta)
+                                .top(px(top_from + (top_to - top_from) * delta))
+                        },
+                    )
+                    .into_any_element()
             };
-            if lyrics_blur
-                && visible
-                && !reading
-                && !is_active
-                && hover_state.current != Some(index)
-                && depth > 0.25
-            {
-                let blur_px = ((depth - 0.35).max(0.0) * 1.05 + 0.35).min(4.2);
+            Some(node)
+        } else {
+            None
+        };
+
+        let mut content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(LYRIC_BLOCK_GAP))
+            .child(main);
+        if let Some(translation) = translation {
+            content = content.child(translation);
+        }
+
+        let fade = match distance {
+            None | Some(0) => 1.0,
+            _ if reading || hover_state.current == Some(index) => 0.96,
+            Some(1) => 0.94,
+            Some(2) => 0.78,
+            _ => 0.62,
+        };
+        if lyrics_blur
+            && visible
+            && !reading
+            && !is_active
+            && hover_state.current != Some(index)
+            && depth > 0.45
+        {
+            let blur_px = ((depth - 0.35).max(0.0) * 1.05 + 0.35).min(4.2);
+            // 过滤掉肉眼几乎不可见的极小模糊（<0.6px），省下整帧共享离屏 RT 的降采样/升采样 pass。
+            if blur_px >= 0.6 {
                 content = content.blur(px(blur_px));
             }
-            let (effective_scale, effective_inset) = if lyrics_3d && near_view {
-                (scale, inset)
-            } else {
-                (1.0, 0.0)
-            };
-            let content = if lyrics_3d && near_view {
-                content
-                    .layer_scale_origin(gpui::point(0.0, 0.5))
-                    .layer_scale(scale)
-                    .layer_translate(gpui::point(px(inset * scale), px(0.0)))
-            } else {
-                content
-            };
-            let content = if is_active {
-                content
-                    .with_animation(
-                        gpui::ElementId::Name(format!("lyric-fade-in-{anim_seq}-{index}").into()),
-                        motion::standard(motion::duration::LYRIC),
-                        |this, delta| this.opacity(0.82 + 0.18 * delta),
-                    )
-                    .into_any_element()
-            } else if was_active {
-                // 退场结束时的亮度必须等于它作为普通行的目标亮度，否则 380ms 后
-                // 会从 0.78 突跳到 1.0（相邻行）——看起来像亮了一下。
-                content
-                    .with_animation(
-                        gpui::ElementId::Name(format!("lyric-fade-out-{anim_seq}-{index}").into()),
-                        motion::standard(motion::duration::LYRIC_OUT),
-                        move |this, delta| this.opacity(1.0 - (1.0 - fade) * delta),
-                    )
-                    .into_any_element()
-            } else {
-                content.opacity(fade).into_any_element()
-            };
-
-            let content_h = (row.height - LYRIC_ROW_PAD * 2.0).max(1.0);
-            let hover_frame = lyric_hover_frame(
-                panel_w,
-                content_h,
-                row.english_h,
-                active_weight,
-                effective_scale,
-                effective_inset,
-            );
-            let at_ms = lyrics.lines.get(index).and_then(|line| line.at_ms);
-            let hover_entity = entity.clone();
-            let click_entity = entity.clone();
-            let hover_pill = at_ms.and_then(|_| {
-                let layer = motion::row_hover_layer(
-                    "lyric-row",
-                    hover_state.fade_for(index),
-                    (theme::radius::ROW * effective_scale).max(6.0),
-                    theme::lyrics_hover_bg(is_active),
-                )?;
-                Some(
-                    div()
-                        .absolute()
-                        .left(px(hover_frame.left))
-                        .top(px(hover_frame.top))
-                        .w(px(hover_frame.width))
-                        .h(px(hover_frame.height))
-                        .child(layer),
+        }
+        let (effective_scale, effective_inset) = if lyrics_3d && near_view {
+            (scale, inset)
+        } else {
+            (1.0, 0.0)
+        };
+        // 把 3D 缩进与交错位移合并到同一层 `layer_translate`，并跳过无感知的极小变换，
+        // 减少 Windows D3D11 串行离屏 `push_filter` 切换次数。
+        let needs_scale = lyrics_3d && near_view && (scale - 1.0).abs() > 0.002;
+        let tx = if lyrics_3d && near_view {
+            inset * scale
+        } else {
+            0.0
+        };
+        let ty = shift + curve;
+        let needs_translate = tx.abs() > 0.05 || ty.abs() > 0.05;
+        if needs_scale {
+            content = content
+                .layer_scale_origin(gpui::point(0.0, 0.5))
+                .layer_scale(scale);
+        }
+        if needs_translate {
+            content = content.layer_translate(gpui::point(px(tx), px(ty)));
+        }
+        let content = if is_active {
+            content
+                .with_animation(
+                    gpui::ElementId::Name(format!("lyric-fade-in-{anim_seq}-{index}").into()),
+                    motion::standard(motion::duration::LYRIC),
+                    |this, delta| this.opacity(0.82 + 0.18 * delta),
                 )
-            });
+                .into_any_element()
+        } else if was_active {
+            // 退场结束时的亮度必须等于它作为普通行的目标亮度，否则 290ms 后
+            // 会从 0.78 突跳到 1.0（相邻行）——看起来像亮了一下。
+            content
+                .with_animation(
+                    gpui::ElementId::Name(format!("lyric-fade-out-{anim_seq}-{index}").into()),
+                    motion::standard(motion::duration::LYRIC_OUT),
+                    move |this, delta| this.opacity(1.0 - (1.0 - fade) * delta),
+                )
+                .into_any_element()
+        } else {
+            content.opacity(fade).into_any_element()
+        };
 
+        let content_h = (row.height - LYRIC_ROW_PAD * 2.0).max(1.0);
+        let hover_frame = lyric_hover_frame(
+            panel_w,
+            content_h,
+            row.english_h,
+            active_weight,
+            effective_scale,
+            effective_inset,
+        );
+        let at_ms = lyrics.lines.get(index).and_then(|line| line.at_ms);
+        let hover_entity = entity.clone();
+        let click_entity = entity.clone();
+        let hover_pill = at_ms.and_then(|_| {
+            let layer = motion::row_hover_layer(
+                "lyric-row",
+                hover_state.fade_for(index),
+                (theme::radius::ROW * effective_scale).max(6.0),
+                theme::lyrics_hover_bg(is_active),
+            )?;
+            Some(
+                div()
+                    .absolute()
+                    .left(px(hover_frame.left))
+                    .top(px(hover_frame.top))
+                    .w(px(hover_frame.width))
+                    .h(px(hover_frame.height))
+                    .child(layer),
+            )
+        });
+
+        rows.push(
             div()
                 .id(("lyric-line", index))
                 .relative()
@@ -839,6 +917,8 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                         .on_click(move |_event: &gpui::ClickEvent, _window, cx: &mut App| {
                             let Some(at_ms) = at_ms else { return };
                             click_entity.update(cx, |root, cx| {
+                                // 用户主动点击歌词跳转时立刻解除滚轮跟随暂停，马上触发居中动画。
+                                root.lyrics_hold_until = None;
                                 root.seek_to_ms(at_ms);
                                 root.lyrics_scroll_line = None;
                                 root.sync_lyrics_position(cx);
@@ -851,7 +931,6 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                         .relative()
                         .w_full()
                         .h(px(content_h))
-                        .top(px(shift + curve))
                         .when_some(hover_pill, |this, pill| this.child(pill))
                         .child(
                             div()
@@ -861,9 +940,19 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                                 .child(content),
                         ),
                 )
-                .into_any_element()
-        })
-        .collect::<Vec<_>>();
+                .into_any_element(),
+        );
+    }
+
+    let (top_spacer, bottom_spacer) = match visible_start {
+        Some(start) => {
+            let top = layout.rows[start].offset;
+            let end_row = &layout.rows[visible_end - 1];
+            let bottom = (total_h - (end_row.offset + end_row.height)).max(0.0);
+            (top, bottom)
+        }
+        None => (total_h, 0.0),
+    };
 
     let mut panel = div()
         .w(px(panel_w))
@@ -885,18 +974,182 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                     .w_full()
                     .flex()
                     .flex_col()
-                    .pt(px(pad))
-                    .pb(px(pad))
+                    .pt(px(pad + top_spacer))
+                    .pb(px(pad + bottom_spacer))
                     .children(rows)
                     .into_any_element(),
             )),
     );
+    #[cfg(debug_assertions)]
+    {
+        let debug_offset_ms = root.lyrics_debug_offset_ms;
+        panel = panel.child(lyrics_debug_offset_bar(debug_offset_ms, cx));
+    }
     panel
         // 换歌（歌词重新加载）时整块淡入，避免上一首的歌词瞬间换成下一首。
         .with_animation(
             gpui::ElementId::Name(format!("lyrics-panel-{lyrics_seq}").into()),
             motion::standard(motion::duration::LYRIC_LOAD),
             |this, delta| this.opacity(0.15 + 0.85 * delta),
+        )
+        .into_any_element()
+}
+
+/// 调试构建专用栏：实时拖动或微调歌词延迟（-300ms .. +800ms），不写入配置文件。
+#[cfg(debug_assertions)]
+fn lyrics_debug_offset_bar(offset_ms: i64, cx: &mut Context<Root>) -> AnyElement {
+    const MIN_MS: i64 = -300;
+    const MAX_MS: i64 = 800;
+    const TRACK_W: f32 = 180.0;
+    let ratio = ((offset_ms - MIN_MS) as f32 / (MAX_MS - MIN_MS) as f32).clamp(0.0, 1.0);
+    let fill_w = (TRACK_W * ratio).clamp(0.0, TRACK_W);
+    let thumb_left = (fill_w - 6.0).clamp(0.0, TRACK_W - 12.0);
+    let entity = cx.entity();
+
+    let step_btn = |id: &'static str, label: &'static str, delta: i64| {
+        let e = entity.clone();
+        div()
+            .id(id)
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(theme::radius::ROW))
+            .text_size(theme::Text::Small.size())
+            .text_color(theme::text_muted())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+            .on_click(move |_: &gpui::ClickEvent, _window, cx: &mut App| {
+                e.update(cx, |root, cx| {
+                    root.lyrics_debug_offset_ms =
+                        (root.lyrics_debug_offset_ms + delta).clamp(MIN_MS, MAX_MS);
+                    cx.notify();
+                });
+            })
+            .child(label)
+    };
+
+    let track_entity = entity.clone();
+    let track_drag_entity = entity.clone();
+    let canvas_entity = entity.clone();
+    let track = div()
+        .id("lyrics-debug-offset-track")
+        .relative()
+        .w(px(TRACK_W))
+        .h(px(20.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            move |event: &gpui::MouseDownEvent, _window, cx: &mut App| {
+                let x = f32::from(event.position.x);
+                track_entity.update(cx, |root, cx| {
+                    if let Some(left) = root.lyrics_debug_track_left {
+                        let r = ((x - left) / TRACK_W).clamp(0.0, 1.0);
+                        let raw = MIN_MS as f32 + r * (MAX_MS - MIN_MS) as f32;
+                        root.lyrics_debug_offset_ms = ((raw / 5.0).round() as i64) * 5;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .on_mouse_move(move |event: &gpui::MouseMoveEvent, _window, cx: &mut App| {
+            if !event.dragging() {
+                return;
+            }
+            let x = f32::from(event.position.x);
+            track_drag_entity.update(cx, |root, cx| {
+                if let Some(left) = root.lyrics_debug_track_left {
+                    let r = ((x - left) / TRACK_W).clamp(0.0, 1.0);
+                    let raw = MIN_MS as f32 + r * (MAX_MS - MIN_MS) as f32;
+                    root.lyrics_debug_offset_ms = ((raw / 5.0).round() as i64) * 5;
+                    cx.notify();
+                }
+            });
+        })
+        .child(
+            gpui::canvas(
+                move |bounds, _window, cx| {
+                    let left = f32::from(bounds.origin.x);
+                    canvas_entity.update(cx, |root, _cx| {
+                        root.lyrics_debug_track_left = Some(left);
+                    });
+                },
+                |_bounds, _, _window, _cx| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .w(px(TRACK_W))
+                .h(px(4.0))
+                .rounded(px(theme::radius::PILL))
+                .bg(theme::surface_hover()),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .w(px(fill_w))
+                .h(px(4.0))
+                .rounded(px(theme::radius::PILL))
+                .bg(theme::accent()),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(thumb_left))
+                .w(px(12.0))
+                .h(px(12.0))
+                .rounded(px(theme::radius::PILL))
+                .bg(theme::text()),
+        );
+
+    let reset_entity = cx.entity();
+    div()
+        .w_full()
+        .pb(px(theme::space::SM))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(theme::radius::PILL))
+                .bg(theme::surface_elevated())
+                .border_1()
+                .border_color(theme::border())
+                .child(step_btn("dbg-off-m50", "-50", -50))
+                .child(step_btn("dbg-off-m10", "-10", -10))
+                .child(track)
+                .child(step_btn("dbg-off-p10", "+10", 10))
+                .child(step_btn("dbg-off-p50", "+50", 50))
+                .child(
+                    div()
+                        .id("dbg-off-reset")
+                        .min_w(px(58.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(theme::radius::ROW))
+                        .text_size(theme::Text::Small.size())
+                        .text_color(theme::text())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::surface_hover()))
+                        .on_click(move |_: &gpui::ClickEvent, _window, cx: &mut App| {
+                            reset_entity.update(cx, |root, cx| {
+                                root.lyrics_debug_offset_ms = 0;
+                                cx.notify();
+                            });
+                        })
+                        .child(format!("{offset_ms:+}ms")),
+                ),
         )
         .into_any_element()
 }
@@ -938,11 +1191,12 @@ fn english_plain(lines: &[LyricTextLine], color: gpui::Rgba, line_h: f32) -> Any
     block.into_any_element()
 }
 
-/// 原版 v1.0.1 逐字/逐词高亮：每个 token 独立排版横排，按权重用 smoothstep 从待唱色平滑点亮到已唱色；
-/// 与「连续扫色」模式完全分开。
+/// 逐字/逐词高亮：有 `.ttml` 真实时间轴时直通每个字的 `(start_ms, end_ms)`
+/// （带输出延迟补偿与 smoothstep 过渡）；普通行级 LRC 回退到按权重推算。
 fn english_word_highlight(
     lines: &[LyricTextLine],
     wipe: f32,
+    position_ms: u64,
     pending_color: gpui::Rgba,
     sung_color: gpui::Rgba,
     line_h: f32,
@@ -963,9 +1217,15 @@ fn english_word_highlight(
             .flex_row()
             .items_center()
             .overflow_hidden();
-        for token in &line.tokens {
-            let eased = token_wipe_progress(wipe, cumulative, token.weight, total);
-            cumulative += token.weight;
+        for (ti, token) in line.tokens.iter().enumerate() {
+            let eased = if let Some(times) = line.token_times.as_deref() {
+                let (st, en) = times[ti];
+                word_span_progress(st, en, position_ms)
+            } else {
+                let p = token_wipe_progress(wipe, cumulative, token.weight, total);
+                cumulative += token.weight;
+                p
+            };
             row = row.child(
                 div()
                     .flex_none()
@@ -988,10 +1248,12 @@ fn token_wipe_progress(wipe: f32, cumulative: f32, weight: f32, total: f32) -> f
     raw * raw * (3.0 - 2.0 * raw)
 }
 
-/// LRC 只有行时间戳。用整形后的宽度推进扫色，保留字距和连字。
+/// 连续扫色：有 `.ttml` 真实时间轴时按每个词的实测前缀像素宽度推进（消除宽窄字母错位）；
+/// 普通行级 LRC 回退到整行匀速扫色。保留字距和连字，0 个离屏 filter。
 fn english_wipe(
     lines: &[LyricTextLine],
     wipe: f32,
+    position_ms: u64,
     pending_color: gpui::Rgba,
     sung_color: gpui::Rgba,
     line_h: f32,
@@ -999,8 +1261,30 @@ fn english_wipe(
     let mut remaining = lines.iter().map(|line| line.width).sum::<f32>() * wipe;
     let mut block = div().w_full().flex().flex_col();
     for line in lines {
-        let sung_width = remaining.clamp(0.0, line.width);
-        remaining -= line.width;
+        let sung_width = if let (Some(times), Some(ends)) =
+            (line.token_times.as_deref(), line.token_ends.as_deref())
+        {
+            let mut prev_end = 0.0f32;
+            let mut w = 0.0f32;
+            for ((st, en), &end_x) in times.iter().zip(ends.iter()) {
+                let frac = word_span_linear(*st, *en, position_ms);
+                if frac <= 0.0 {
+                    w = prev_end;
+                    break;
+                }
+                if frac < 1.0 {
+                    w = prev_end + (end_x - prev_end) * frac;
+                    break;
+                }
+                w = end_x;
+                prev_end = end_x;
+            }
+            w.clamp(0.0, line.width)
+        } else {
+            let w = remaining.clamp(0.0, line.width);
+            remaining -= line.width;
+            w
+        };
         let complete = sung_width >= line.width;
         let text = |color| {
             div()
@@ -1039,9 +1323,9 @@ fn english_wipe(
     block.into_any_element()
 }
 
-/// 使用与歌词软弹簧（k=70, ω≈8.37）同频的临界阻尼级联偏移，保持柔和弹性同时在末尾干净落稳。
+/// 使用与歌词软弹簧（k=95, ω≈9.75）同频的临界阻尼级联偏移，保持柔和弹性同时在末尾干净落稳。
 fn stagger_offset(elapsed: f32, scroll_delta: f32, is_below: bool, distance: usize) -> f32 {
-    const OMEGA: f32 = 8.37;
+    const OMEGA: f32 = 9.75;
     const STEP_BELOW: f32 = 0.044;
     const STEP_ABOVE: f32 = 0.022;
     const MAX_DELAY: f32 = 0.22;
@@ -1050,7 +1334,13 @@ fn stagger_offset(elapsed: f32, scroll_delta: f32, is_below: bool, distance: usi
     }
     let delay_step = if is_below { STEP_BELOW } else { STEP_ABOVE };
     let delay = (delay_step * distance.min(6) as f32).min(MAX_DELAY);
-    let lag_scale = if is_below { 1.0 } else { 0.58 };
+    // 远距离（>6 行）平滑衰减而不是在 6→7 处突降为 0，避免高屏/小字号下相邻行断层重叠。
+    let far_fade = if distance <= 6 {
+        1.0
+    } else {
+        (1.0 - (distance - 6) as f32 * 0.25).max(0.0)
+    };
+    let lag_scale = if is_below { 1.0 } else { 0.38 } * far_fade;
     let spring_progress = |t: f32| -> f32 {
         if t <= 0.0 {
             0.0

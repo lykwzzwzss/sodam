@@ -221,9 +221,15 @@ impl Queue {
                 self.index = (self.index + 1) % self.tracks.len();
             }
             PlayMode::Shuffle => {
-                self.history.push(self.index);
+                if self.tracks.len() <= 1 {
+                    self.history.clear();
+                    self.shuffle_round.clear();
+                    self.redo = None;
+                    return self.current();
+                }
                 // 「上一首」之后按「下一首」应回到被放弃的那首，而不是重新随机。
                 if let Some(redo) = self.redo.take() {
+                    self.history.push(self.index);
                     // `rewind` 把它插回了轮次首位；回到它之后要摘掉，
                     // 否则「接下来」会重复显示，下一轮还会再播一次。
                     self.shuffle_round.retain(|index| *index != redo);
@@ -237,6 +243,7 @@ impl Queue {
                     return self.current();
                 }
                 if let Some(next) = self.next_shuffle_index() {
+                    self.history.push(self.index);
                     self.index = next;
                     // 本轮播完就立刻开新一轮：面板的「接下来」不该出现空档，
                     // 否则用户会以为没歌了。清历史保证「上一首」不跨轮回退。
@@ -377,18 +384,32 @@ impl Queue {
             return None;
         }
         if self.mode == PlayMode::Shuffle {
-            if let Some(previous) = self.history.pop() {
-                if previous < self.tracks.len() {
-                    // 记下被放弃的那首，下一次「下一首」原路返回它。
-                    self.redo = Some(self.index);
-                    // 它重新回到待播轮次的最前面，面板与「下一首」保持一致。
-                    if !self.shuffle_round.contains(&self.index) && self.index != previous {
-                        self.shuffle_round.insert(0, self.index);
+            let abandoned = self.index;
+            let target = loop {
+                match self.history.pop() {
+                    Some(previous) if previous < self.tracks.len() => break previous,
+                    Some(_) => continue,
+                    None => {
+                        break if abandoned == 0 {
+                            self.tracks.len() - 1
+                        } else {
+                            abandoned - 1
+                        };
                     }
-                    self.index = previous;
-                    return self.current();
                 }
+            };
+            if abandoned != target {
+                // 记下被放弃的那首，下一次「下一首」原路返回它。
+                self.redo = Some(abandoned);
+                // 它重新回到待播轮次的最前面，面板与「下一首」保持一致。
+                self.shuffle_round.retain(|value| *value != abandoned);
+                self.shuffle_round.insert(0, abandoned);
+            } else {
+                self.redo = None;
             }
+            self.shuffle_round.retain(|value| *value != target);
+            self.index = target;
+            return self.current();
         }
         self.index = if self.index == 0 {
             self.tracks.len() - 1
@@ -785,5 +806,57 @@ mod tests {
         assert_eq!(queue.current().unwrap().title, "t1");
         // 越界拒绝
         assert!(queue.remove(9).is_none());
+    }
+
+    #[test]
+    fn shuffle_rewind_with_empty_history_preserves_round_invariants() {
+        let mut queue = Queue::new(tracks(4));
+        queue.mode = PlayMode::Shuffle;
+        queue.restore(
+            tracks(4),
+            QueueState {
+                index: 0,
+                history: Vec::new(),
+                shuffle_round: vec![3, 1, 2],
+                redo: None,
+            },
+        );
+        assert_eq!(queue.rewind().unwrap().id, "3");
+        assert_eq!(queue.redo, Some(0));
+        assert_eq!(queue.upcoming(), vec![0, 1, 2]);
+        assert!(!queue.upcoming().contains(&queue.index()));
+        assert_eq!(queue.advance().unwrap().id, "0");
+    }
+
+    #[test]
+    fn shuffle_rewind_moves_existing_abandoned_track_to_front() {
+        let mut queue = Queue::new(tracks(4));
+        queue.mode = PlayMode::Shuffle;
+        queue.restore(
+            tracks(4),
+            QueueState {
+                index: 2,
+                history: vec![0],
+                shuffle_round: vec![3, 2, 1],
+                redo: None,
+            },
+        );
+        assert_eq!(queue.rewind().unwrap().id, "0");
+        assert_eq!(queue.redo, Some(2));
+        assert_eq!(queue.upcoming(), vec![2, 3, 1]);
+        assert_eq!(queue.advance().unwrap().id, "2");
+        assert_eq!(queue.upcoming(), vec![3, 1]);
+    }
+
+    #[test]
+    fn shuffle_single_track_does_not_grow_history() {
+        let mut queue = Queue::new(tracks(1));
+        queue.mode = PlayMode::Shuffle;
+        for _ in 0..10 {
+            assert_eq!(queue.advance().unwrap().id, "0");
+        }
+        assert!(queue.state().history.is_empty());
+        assert!(queue.upcoming().is_empty());
+        assert_eq!(queue.redo, None);
     }
 }

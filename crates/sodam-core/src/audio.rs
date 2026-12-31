@@ -33,6 +33,9 @@ pub struct PlaybackSnapshot {
     pub title: String,
     pub playing: bool,
     pub position_seconds: f64,
+    /// `position_seconds` 被采样时的单调时钟时刻，UI 据此补齐跨线程轮询间隔，
+    /// 避免把几十毫秒前的旧位置当成「此刻」外推导致歌词整体慢半拍。
+    pub position_captured_at: Option<std::time::Instant>,
     pub duration_seconds: f64,
     pub volume: f32,
     /// 最近一次错误（设备不可用、解码失败…），UI 直接展示
@@ -55,6 +58,22 @@ impl PlaybackSnapshot {
     /// 总时长 `mm:ss`。
     pub fn duration_label(&self) -> String {
         format_seconds(self.duration_seconds)
+    }
+
+    /// 结合采集时刻把 `position_seconds` 推进到 `now`，消除音频线程轮询间隔造成的滞后。
+    pub fn interpolated_position_seconds(&self, now: std::time::Instant) -> f64 {
+        if !self.playing {
+            return self.position_seconds;
+        }
+        let extra = self.position_captured_at.map_or(0.0, |at| {
+            now.saturating_duration_since(at).as_secs_f64().min(0.5)
+        });
+        let pos = self.position_seconds + extra;
+        if self.duration_seconds > 0.0 {
+            pos.min(self.duration_seconds)
+        } else {
+            pos
+        }
     }
 }
 
@@ -152,6 +171,7 @@ pub struct PlaybackEngine {
     tx: Sender<Command>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
     next_load: AtomicU64,
+    active_load_seq: Arc<AtomicU64>,
     loudness: crate::loudness::LoudnessManager,
     loudness_gain_bits: Arc<AtomicU32>,
 }
@@ -178,8 +198,10 @@ impl PlaybackEngine {
         let loudness =
             crate::loudness::LoudnessManager::new(crate::loudness::default_cache_path(), false);
         let loudness_gain_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let active_load_seq = Arc::new(AtomicU64::new(0));
         let worker_loudness = loudness.clone();
         let worker_gain_bits = Arc::clone(&loudness_gain_bits);
+        let worker_load_seq = Arc::clone(&active_load_seq);
         let state = snapshot.clone();
         let spawned = std::thread::Builder::new()
             .name("sodam-audio".to_string())
@@ -189,6 +211,7 @@ impl PlaybackEngine {
                     state,
                     worker_loudness,
                     worker_gain_bits,
+                    worker_load_seq,
                     open_output,
                     probe,
                 )
@@ -210,6 +233,7 @@ impl PlaybackEngine {
             tx,
             snapshot,
             next_load: AtomicU64::new(1),
+            active_load_seq,
             loudness,
             loudness_gain_bits,
         }
@@ -226,25 +250,22 @@ impl PlaybackEngine {
                 .store(1.0_f32.to_bits(), Ordering::Relaxed);
             return;
         }
-        let track_id = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .track_id
-            .clone();
+        let (track_id, load_seq) = {
+            let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            (snap.track_id.clone(), snap.load_seq)
+        };
         if let Some(raw_path) = track_id.strip_prefix("local:") {
-            let path = PathBuf::from(raw_path);
-            let loudness = self.loudness.clone();
-            let gain_bits = Arc::clone(&self.loudness_gain_bits);
-            std::thread::Builder::new()
-                .name("sodam-loudness-current".into())
-                .spawn(move || {
-                    let gain = loudness.get_or_analyze_gain(&track_id, &path);
-                    if loudness.is_enabled() {
-                        gain_bits.store(gain.to_bits(), Ordering::Relaxed);
-                    }
-                })
-                .ok();
+            if self.active_load_seq.load(Ordering::Acquire) == load_seq {
+                let path = PathBuf::from(raw_path);
+                spawn_loudness_analysis(
+                    self.loudness.clone(),
+                    Arc::clone(&self.loudness_gain_bits),
+                    Arc::clone(&self.active_load_seq),
+                    load_seq,
+                    track_id,
+                    path,
+                );
+            }
         }
     }
 
@@ -331,6 +352,7 @@ impl PlaybackEngine {
             snap.seek_pending = true;
             snap.finished = false;
             snap.position_seconds = clamped;
+            snap.position_captured_at = Some(std::time::Instant::now());
             (snap.seek_seq, clamped, snap.track_id.clone())
         };
         self.send(Command::Seek {
@@ -370,6 +392,25 @@ fn initial_volume(saved: f32, override_value: Option<&str>) -> f32 {
         .clamp(0.0, 1.0)
 }
 
+fn spawn_loudness_analysis(
+    loudness: crate::loudness::LoudnessManager,
+    gain_bits: Arc<AtomicU32>,
+    active_load_seq: Arc<AtomicU64>,
+    expected_seq: u64,
+    track_id: String,
+    path: PathBuf,
+) {
+    std::thread::Builder::new()
+        .name("sodam-loudness-current".into())
+        .spawn(move || {
+            let gain = loudness.get_or_analyze_gain(&track_id, &path);
+            if loudness.is_enabled() && active_load_seq.load(Ordering::Acquire) == expected_seq {
+                gain_bits.store(gain.to_bits(), Ordering::Relaxed);
+            }
+        })
+        .ok();
+}
+
 fn load_failed(
     state: &Arc<Mutex<PlaybackSnapshot>>,
     track: &TrackItem,
@@ -382,21 +423,25 @@ fn load_failed(
         snap.title = track.title.clone();
         snap.load_seq = sequence;
         snap.position_seconds = 0.0;
+        snap.position_captured_at = None;
         snap.duration_seconds = track.duration_seconds.max(0) as f64;
         snap.error = message;
         snap.playing = false;
         snap.finished = false;
+        snap.seek_pending = false;
     }
 }
 
 fn sync_progress(state: &Arc<Mutex<PlaybackSnapshot>>, player: &rodio::Player) {
     // 不拿快照锁调用 rodio，避免设备/解码器锁等待传染到 UI 的 snapshot()。
+    let captured_at = std::time::Instant::now();
     let position = player.get_pos().as_secs_f64();
     let playing = !player.is_paused() && !player.empty();
     {
         let mut snap = state.lock().unwrap_or_else(|error| error.into_inner());
         if !snap.seek_pending {
             snap.position_seconds = position;
+            snap.position_captured_at = Some(captured_at);
         }
         snap.playing = playing;
     }
@@ -421,6 +466,7 @@ fn mark_seek_succeeded(
         snap.finished = false;
         snap.error.clear();
         snap.position_seconds = seconds;
+        snap.position_captured_at = Some(std::time::Instant::now());
         snap.playing = playing;
     }
 }
@@ -551,8 +597,8 @@ fn probe_default_output_id() -> Option<String> {
     device.id().ok().map(|id| id.to_string())
 }
 
-/// 默认输出设备轮询节流：播放线程 100ms 一个 tick，20 个 tick ≈ 2 秒。
-const DEVICE_POLL_TICKS: u8 = 20;
+/// 默认输出设备轮询节流：播放线程 25ms 一个 tick，80 个 tick ≈ 2 秒。
+const DEVICE_POLL_TICKS: u8 = 80;
 
 /// 默认输出设备变化检测。
 ///
@@ -595,6 +641,7 @@ fn audio_thread(
     state: Arc<Mutex<PlaybackSnapshot>>,
     loudness: crate::loudness::LoudnessManager,
     loudness_gain_bits: Arc<AtomicU32>,
+    active_load_seq: Arc<AtomicU64>,
     mut open_output: impl FnMut(OutputErrors) -> OutputResult,
     mut probe: impl FnMut() -> Option<String>,
 ) {
@@ -630,9 +677,9 @@ fn audio_thread(
             set_error(&state, error);
             finished_reported = true;
         }
-        // 为什么要超时 recv：进度必须**持续**更新（UI 的进度条依赖它）。
-        // 之前只在 play/pause 时同步一次，所以进度条永远停在 0。
-        let command = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        // 为什么要超时 recv：进度必须**持续**更新（UI 的进度条与逐字歌词依赖它）。
+        // 25ms 一拍配合采集时间戳，既不占 CPU，又能把跨线程时钟误差压到几毫秒内。
+        let command = match rx.recv_timeout(std::time::Duration::from_millis(25)) {
             Ok(command) => Some(command),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -693,6 +740,8 @@ fn audio_thread(
                 position_seconds,
                 paused,
             } => {
+                // 立即更新装载序号，让上一首仍在跑的响度分析线程失效。
+                active_load_seq.store(sequence, Ordering::Release);
                 if let Some(previous) = player.take() {
                     previous.stop();
                 }
@@ -701,6 +750,8 @@ fn audio_thread(
                         Ok(device) => output = Some(device),
                         Err(err) => {
                             log_engine_failure("装载时重开音频设备失败", &err);
+                            current_path = None;
+                            finished_reported = true;
                             load_failed(
                                 &state,
                                 &track,
@@ -741,10 +792,13 @@ fn audio_thread(
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .volume;
-                let target_gain = if loudness.is_enabled() {
-                    loudness.get_or_analyze_gain(&track.id, &path)
+                let (target_gain, needs_analysis) = if loudness.is_enabled() {
+                    match loudness.get_valid_gain(&track.id, &path) {
+                        Some(gain) => (gain, false),
+                        None => (1.0, true),
+                    }
                 } else {
-                    1.0
+                    (1.0, false)
                 };
                 loudness_gain_bits.store(target_gain.to_bits(), Ordering::Relaxed);
                 new_player.set_volume(volume);
@@ -774,11 +828,22 @@ fn audio_thread(
                     snap.title = track.title.clone();
                     snap.playing = !paused;
                     snap.position_seconds = start_position;
+                    snap.position_captured_at = Some(std::time::Instant::now());
                     snap.duration_seconds = track.duration_seconds.max(0) as f64;
                     snap.error.clear();
                     snap.finished = false;
                     snap.seek_pending = false;
                     finished_reported = false;
+                }
+                if needs_analysis {
+                    spawn_loudness_analysis(
+                        loudness.clone(),
+                        Arc::clone(&loudness_gain_bits),
+                        Arc::clone(&active_load_seq),
+                        sequence,
+                        track.id.clone(),
+                        path.clone(),
+                    );
                 }
                 player = Some(new_player);
                 current_path = Some(path);
@@ -966,6 +1031,7 @@ fn follow_default_output(
     {
         let mut snap = state.lock().unwrap_or_else(|error| error.into_inner());
         snap.position_seconds = position.as_secs_f64();
+        snap.position_captured_at = Some(std::time::Instant::now());
         snap.playing = !paused;
         snap.error.clear();
     }
@@ -1024,6 +1090,7 @@ mod tests {
                 ..Default::default()
             })),
             next_load: AtomicU64::new(1),
+            active_load_seq: Arc::new(AtomicU64::new(0)),
             loudness: crate::loudness::LoudnessManager::new(
                 std::env::temp_dir().join("sodam-test-loudness-1.json"),
                 false,
@@ -1209,6 +1276,7 @@ mod tests {
             tx,
             snapshot: Arc::new(Mutex::new(PlaybackSnapshot::default())),
             next_load: AtomicU64::new(1),
+            active_load_seq: Arc::new(AtomicU64::new(0)),
             loudness: crate::loudness::LoudnessManager::new(
                 std::env::temp_dir().join("sodam-test-loudness-1.json"),
                 false,
@@ -1236,6 +1304,7 @@ mod tests {
         let state = Arc::new(Mutex::new(PlaybackSnapshot {
             finished: true,
             playing: true,
+            seek_pending: true,
             ..Default::default()
         }));
         let track = TrackItem {
@@ -1246,7 +1315,7 @@ mod tests {
         let snap = state.lock().unwrap();
         assert_eq!(snap.load_seq, 42);
         assert_eq!(snap.track_id, track.id);
-        assert!(!snap.playing && !snap.finished);
+        assert!(!snap.playing && !snap.finished && !snap.seek_pending);
         assert!(!snap.error.is_empty());
     }
 

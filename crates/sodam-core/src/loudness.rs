@@ -144,14 +144,33 @@ pub fn default_cache_path() -> PathBuf {
 
 type LoudnessQueue = Arc<(Mutex<VecDeque<(String, PathBuf)>>, Condvar)>;
 
-/// 线程安全的响度分析缓存与后台低并发分析队列。
-#[derive(Clone)]
-pub struct LoudnessManager {
+struct LoudnessInner {
     cache_path: PathBuf,
     entries: Arc<Mutex<HashMap<String, LoudnessEntry>>>,
     queue: LoudnessQueue,
     enabled: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for LoudnessInner {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let (_, cvar) = &*self.queue;
+        cvar.notify_all();
+        if let Ok(mut workers) = self.workers.lock() {
+            for handle in workers.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// 线程安全的响度分析缓存与后台低并发分析队列。
+#[derive(Clone)]
+pub struct LoudnessManager {
+    inner: Arc<LoudnessInner>,
 }
 
 impl LoudnessManager {
@@ -160,18 +179,21 @@ impl LoudnessManager {
         let entries = Arc::new(Mutex::new(loaded));
         let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
         let pending_saves = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::with_capacity(WORKER_CONCURRENCY);
 
         for idx in 0..WORKER_CONCURRENCY {
             let worker_entries = Arc::clone(&entries);
             let worker_queue = Arc::clone(&queue);
             let worker_enabled = Arc::clone(&enabled);
+            let worker_shutdown = Arc::clone(&shutdown);
             let worker_gen = Arc::clone(&generation);
             let worker_saves = Arc::clone(&pending_saves);
             let worker_path = cache_path.clone();
 
-            std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("sodam-loudness-{idx}"))
                 .spawn(move || {
                     Self::worker_loop(
@@ -179,19 +201,26 @@ impl LoudnessManager {
                         worker_entries,
                         worker_queue,
                         worker_enabled,
+                        worker_shutdown,
                         worker_gen,
                         worker_saves,
                     );
                 })
-                .ok();
+            {
+                workers.push(handle);
+            }
         }
 
         Self {
-            cache_path,
-            entries,
-            queue,
-            enabled,
-            generation,
+            inner: Arc::new(LoudnessInner {
+                cache_path,
+                entries,
+                queue,
+                enabled,
+                shutdown,
+                generation,
+                workers: Mutex::new(workers),
+            }),
         }
     }
 
@@ -206,12 +235,12 @@ impl LoudnessManager {
 
     pub fn save(&self) {
         let snapshot = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
             LoudnessCacheFile {
                 entries: guard.clone(),
             }
         };
-        Self::save_to(&self.cache_path, &snapshot);
+        Self::save_to(&self.inner.cache_path, &snapshot);
     }
 
     fn save_to(path: &Path, data: &LoudnessCacheFile) {
@@ -232,22 +261,22 @@ impl LoudnessManager {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.inner.enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
-            self.generation.fetch_add(1, Ordering::Relaxed);
-            let (lock, _) = &*self.queue;
+            self.inner.generation.fetch_add(1, Ordering::Relaxed);
+            let (lock, _) = &*self.inner.queue;
             lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.inner.enabled.load(Ordering::Relaxed)
     }
 
     /// 若缓存有效（算法版本、文件大小、修改时间均匹配），直接返回线性增益。
     pub fn get_valid_gain(&self, track_id: &str, path: &Path) -> Option<f32> {
         let (size, mtime) = file_signature(path)?;
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get(track_id)?;
         if entry.algo_version == ALGO_VERSION
             && entry.file_size == size
@@ -271,7 +300,7 @@ impl LoudnessManager {
             Ok(entry) => {
                 let gain = entry.gain_linear;
                 {
-                    let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
                     guard.insert(track_id.to_string(), entry);
                 }
                 self.save();
@@ -295,10 +324,17 @@ impl LoudnessManager {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let (lock, cvar) = &*self.queue;
+        let missing: Vec<(String, PathBuf)> = items
+            .into_iter()
+            .filter(|(track_id, path)| self.get_valid_gain(track_id, path).is_none())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.inner.queue;
         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-        for (track_id, path) in items {
-            if self.get_valid_gain(&track_id, &path).is_none() {
+        for (track_id, path) in missing {
+            if !queue.iter().any(|(id, p)| id == &track_id && p == &path) {
                 queue.push_back((track_id, path));
             }
         }
@@ -310,6 +346,7 @@ impl LoudnessManager {
         entries: Arc<Mutex<HashMap<String, LoudnessEntry>>>,
         queue: LoudnessQueue,
         enabled: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
         generation: Arc<AtomicU64>,
         pending_saves: Arc<AtomicUsize>,
     ) {
@@ -317,11 +354,19 @@ impl LoudnessManager {
             let item = {
                 let (lock, cvar) = &*queue;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.is_empty() || !enabled.load(Ordering::Relaxed) {
+                while (guard.is_empty() || !enabled.load(Ordering::Relaxed))
+                    && !shutdown.load(Ordering::Acquire)
+                {
                     if pending_saves.swap(0, Ordering::Relaxed) > 0 {
                         Self::save_snapshot(&cache_path, &entries);
                     }
                     guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    if pending_saves.swap(0, Ordering::Relaxed) > 0 {
+                        Self::save_snapshot(&cache_path, &entries);
+                    }
+                    return;
                 }
                 guard.pop_front()
             };
@@ -329,7 +374,7 @@ impl LoudnessManager {
             let Some((track_id, path)) = item else {
                 continue;
             };
-            if !enabled.load(Ordering::Relaxed) {
+            if !enabled.load(Ordering::Relaxed) || shutdown.load(Ordering::Acquire) {
                 continue;
             }
             let gen_before = generation.load(Ordering::Relaxed);
@@ -350,6 +395,7 @@ impl LoudnessManager {
             if let Ok(entry) = analyze_file(&path, &track_id) {
                 if generation.load(Ordering::Relaxed) == gen_before
                     && enabled.load(Ordering::Relaxed)
+                    && !shutdown.load(Ordering::Acquire)
                 {
                     entries
                         .lock()

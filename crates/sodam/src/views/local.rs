@@ -258,7 +258,7 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
             "local-search-list",
             scroll_handle.clone(),
         ));
-        // 歌单页 → 搜索页是结构变化：标题区域 220ms 淡入 + 下移归位；
+        // 歌单页 → 搜索页是结构变化：标题区域按 `duration::SEARCH`（350ms）淡入 + 下移归位；
         // 逐字符过滤期间元素 id 不变，不会跟着输入抖动。
         column = column.child(header.with_animation(
             "search-header",
@@ -408,8 +408,8 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                 );
             }
 
-            // 头图只做透明度交叉，不再缩放：歌单身份变化 550ms，
-            // 同一张图 96→320 升级 120ms。新图没准备好时继续显示旧图。
+            // 头图只做透明度交叉，不再缩放：歌单身份变化按 `duration::COVER`（420ms），
+            // 同一张图 96→320 升级按 `duration::COVER_UPGRADE`（120ms）。新图没准备好时继续显示旧图。
             let hero_placeholder = div()
                 .absolute()
                 .top(px(0.0))
@@ -430,14 +430,14 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                 .relative()
                 .flex_none()
                 .size(px(200.0))
-                .rounded(px(theme::radius::CARD))
+                .rounded(px(theme::radius::ART))
                 .overflow_hidden()
                 .shadow_lg();
             for layer in motion::cover_layers_scaled(
                 "local-hero",
                 &root.hero_cover_fade,
                 hero_duration,
-                theme::radius::CARD,
+                theme::radius::ART,
                 hero_placeholder,
                 1.0,
             ) {
@@ -812,6 +812,7 @@ fn empty_library_state(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 .bg(theme::playlist_action())
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::playlist_action_hover()))
+                .active(|style| style.layer_scale(0.97))
                 .text_size(theme::Text::Body.size())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::playlist_action_text())

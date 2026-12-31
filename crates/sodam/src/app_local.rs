@@ -61,6 +61,17 @@ impl Root {
         .detach();
     }
 
+    /// 清空封面预热与缓存，并作废仍在飞的预热任务。
+    fn clear_cover_caches(&mut self) {
+        self.cover_prewarm_seq = self.cover_prewarm_seq.wrapping_add(1);
+        self.cover_thumbs = std::sync::Arc::new(HashMap::new());
+        self.cover_palettes.clear();
+        self.cover_files.clear();
+        self.cover_requests.clear();
+        self.hero_thumbs.clear();
+        self.hero_sources.clear();
+    }
+
     /// 按配置里的文件夹在后台扫描，回 UI 线程整体替换扫描结果。
     pub(crate) fn scan_local_library(&mut self, cx: &mut Context<Self>) {
         self.local_scan_generation = self.local_scan_generation.wrapping_add(1);
@@ -71,11 +82,7 @@ impl Root {
             self.local_loading = false;
             self.local_loading_visible = false;
             self.local_error = None;
-            self.cover_prewarm_seq = self.cover_prewarm_seq.wrapping_add(1);
-            self.cover_thumbs = std::sync::Arc::new(std::collections::HashMap::new());
-            self.cover_palettes.clear();
-            self.cover_files.clear();
-            self.cover_requests.clear();
+            self.clear_cover_caches();
             self.search_cache = None;
             self.local_selected = 0;
             self.sidebar_selection_shown = 0;
@@ -136,8 +143,9 @@ impl Root {
                 root.local_hover.clear();
                 root.playlist_transition = None;
                 if playlists == 0 {
-                    // 新文件夹读不到：清掉旧库，避免继续展示上一个文件夹的曲目。
+                    // 新文件夹读不到：清掉旧库和封面缓存，避免继续展示上一个文件夹的曲目。
                     root.local_library = None;
+                    root.clear_cover_caches();
                     root.search_cache = None;
                     let mut message = root.tr("读取本地音乐失败：").to_string();
                     message.push_str(&target);

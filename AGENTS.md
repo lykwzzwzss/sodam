@@ -60,7 +60,7 @@ packaging/windows/       Windows 安装器脚本与本机验收注意事项
 4. **错误不 panic**：文件/配置错误写入状态行（`Root::status_line`，见 `set_status_text`）
    或页面提示；只有启动期不可恢复错误才允许 panic。
 5. **凭据不入库、不入日志**：任何账号、Cookie、签名 Token 禁止提交或打印。
-6. **UI 改动必须真机验证**：Windows 用 `_dev/run.ps1` 启动确认；Arch 用
+6. **UI 改动必须真机验证**：Windows 用 `cargo run -p sodam` 启动确认；Arch 用
    `scripts/run.sh`；不能只过 `cargo check`。
 7. **提交前必须跑** check + fmt + clippy + test（Arch 用 `scripts/check.sh` 资源护栏；
    Windows 直接跑四件套）。
@@ -70,16 +70,20 @@ packaging/windows/       Windows 安装器脚本与本机验收注意事项
 
 ## 开发环境（Windows 工作区）
 
-全部工具链都在仓库目录内（可直接随仓库移动）：
+使用本机统一管理的 Rust MSVC 工具链，不在仓库内放置私有 `rustup/`、`cargo/` 或 `mingw/` 目录（与 `.github/workflows/ci.yml` 的 Windows job 一致）：
 
-```text
-rustup/  cargo/  mingw/  三套工具链；target/ 是构建产物缓存
-env.ps1  设置 RUSTUP_HOME/CARGO_HOME/PATH；从工作区根跑 cargo 即可（默认 target/）
-_dev/    真机验证脚本（run*.ps1 启动 sodam + 窗口操作 + 截图）
+- **Rust 工具链**：由统一环境脚本加载（`CARGO_HOME` / `RUSTUP_HOME` 指向 `D:\Env`，默认 `stable-x86_64-pc-windows-msvc`，含 `clippy`、`rustfmt`）。
+- **C/C++ 工具链**：Visual Studio 2026（VC Tools）+ Windows SDK。
+- **构建产物**：仓库根 `target/`（已在 `.gitignore` 中忽略）。
+- **常用命令**：从仓库根目录直接执行：
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked -p sodam
+cargo run -p sodam
 ```
-
-`_dev/run-window.ps1`（自然启动尺寸截图）、`_dev/measure-window.ps1`（量窗口矩形）等
-是验收 UI 用的；改动界面后至少跑一个。
 
 ## GPUI 依赖
 

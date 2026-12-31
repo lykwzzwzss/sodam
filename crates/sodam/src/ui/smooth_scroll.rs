@@ -13,15 +13,15 @@ use gpui::{point, px, ScrollHandle};
 /// 这里略高于临界值，停下时不会来回晃。
 const STIFFNESS: f32 = 180.0;
 const DAMPING: f32 = 30.0;
-/// 歌词换行居中的软弹簧：保留原有的柔和滑行阻尼曲线，
-/// 阻尼略大于 `2*sqrt(70) ≈ 16.73` 确保严格无过冲回弹。
-const LYRICS_STIFFNESS: f32 = 70.0;
-const LYRICS_DAMPING: f32 = 17.5;
+/// 歌词换行居中的软弹簧：与 250ms 换行提前量配对，
+/// 阻尼略大于 `2*sqrt(95) ≈ 19.49` 确保严格无过冲回弹。
+const LYRICS_STIFFNESS: f32 = 95.0;
+const LYRICS_DAMPING: f32 = 19.5;
 /// 速度上限，避免长按滚轮后瞬移。
 const MAX_SPEED: f32 = 6_000.0;
-/// 距离目标小于 0.85px 且速度足够小时直接落稳，消掉滚动末尾 1px 像素取整微抖。
-const SNAP_DISTANCE: f32 = 0.85;
-const SNAP_SPEED: f32 = 10.0;
+/// 距离目标小于 0.15px 且速度足够小时才落稳，避免末尾 0.85px 单帧硬吸附造成上下微抖。
+const SNAP_DISTANCE: f32 = 0.15;
+const SNAP_SPEED: f32 = 2.0;
 /// 滚轮一格给初速度的系数：手停下后还有一小段惯性。
 const WHEEL_IMPULSE: f32 = 12.0;
 
@@ -76,7 +76,9 @@ impl ScrollAnim {
         //    调用方紧接着会把 offset 写回动画位置，抵消那一次跳动；
         // 2. applied 等于当前位置 → 内建滚动没生效，直接攒目标；
         // 3. 两者都不是 → 拖滚动条/代码跳转，先对齐实际位置。
-        let builtin_applied = (applied - (self.current - delta)).abs() <= 1.0;
+        // 1. applied 正好是「当前位置减增量（经边界钳位）」→ 内建滚动已生效，忽略它；
+        let expected_builtin = (self.current - delta).clamp(0.0, self.max);
+        let builtin_applied = (applied - expected_builtin).abs() <= 1.0;
         if !builtin_applied && (applied - self.current).abs() > 1.0 {
             self.current = applied.clamp(0.0, self.max);
             self.target = self.current;
@@ -95,19 +97,18 @@ impl ScrollAnim {
         }
     }
 
-    /// 歌词换行居中：用更慢的软弹簧滑过去，换行时不会「啪」地跳到中间。
-    ///
-    /// 连续跳行时只换目标，不重置速度，所以快速连跳也是连续的滑行。
+    /// 软弹簧居中滚动：切换目标时把旧速度钳位在新目标方向内，
+    /// 避免快速改目标或点中当前分组时仍顺着旧惯性短暂滑过。
     pub fn animate_to_soft(&mut self, applied: f32, target: f32, max: f32) {
+        let max = max.max(0.0);
+        let distance = target.clamp(0.0, max) - applied.clamp(0.0, max);
+        let limit = distance * LYRICS_STIFFNESS.sqrt();
+        self.velocity = self.velocity.clamp(limit.min(0.0), limit.max(0.0));
         self.animate_to_with(applied, target, max, LYRICS_STIFFNESS, LYRICS_DAMPING);
     }
 
     /// 换行很快时仍沿新目标前进，避免上一段速度让列表先反向或冲过近处锚点。
     pub fn animate_to_lyric(&mut self, applied: f32, target: f32, max: f32) {
-        let max = max.max(0.0);
-        let distance = target.clamp(0.0, max) - applied.clamp(0.0, max);
-        let limit = distance * LYRICS_STIFFNESS.sqrt();
-        self.velocity = self.velocity.clamp(limit.min(0.0), limit.max(0.0));
         self.animate_to_soft(applied, target, max);
     }
 

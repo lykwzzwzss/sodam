@@ -456,8 +456,13 @@ pub fn create_status_item(
         }
     }));
 
-    // 封面每 500ms 会被同步一次，按源路径缓存解码结果。
-    let mut cover_cache: Option<(std::path::PathBuf, tray_icon::menu::Icon)> = None;
+    // 封面每 500ms 会被同步一次，按源路径缓存解码结果（包括失败的 None，避免每拍重试读盘）。
+    let mut cover_cache: Option<(std::path::PathBuf, Option<tray_icon::menu::Icon>)> = None;
+    let mut last_caption: Option<String> = None;
+    let mut last_has_track: Option<bool> = None;
+    let mut last_playing: Option<bool> = None;
+    let mut last_language = None;
+    let mut last_cover_path: Option<Option<std::path::PathBuf>> = None;
 
     move |state: TrayState| {
         let Some(tray) = &tray else {
@@ -465,32 +470,47 @@ pub fn create_status_item(
         };
         let language = state.language;
         let caption = state.caption();
-        caption_item.set_text(caption.clone());
-        caption_item.set_enabled(state.has_track);
-        let cover = state.cover_path.as_ref().and_then(|path| {
-            if cover_cache
-                .as_ref()
-                .is_some_and(|(cached, _)| cached == path)
-            {
-                return cover_cache.as_ref().map(|(_, icon)| icon.clone());
-            }
-            let icon = cover_icon(path)?;
-            cover_cache = Some((path.clone(), icon.clone()));
-            Some(icon)
-        });
-        caption_item.set_icon(cover);
+        if last_caption.as_deref() != Some(caption.as_str()) {
+            caption_item.set_text(caption.clone());
+            // tooltip 跟菜单那行一致，悬停图标就能看到在放什么。
+            let _ = tray.set_tooltip(Some(caption.clone()));
+            last_caption = Some(caption);
+        }
+        if last_has_track != Some(state.has_track) {
+            caption_item.set_enabled(state.has_track);
+            last_has_track = Some(state.has_track);
+        }
+        if last_cover_path.as_ref() != Some(&state.cover_path) {
+            last_cover_path = Some(state.cover_path.clone());
+            let cover = state.cover_path.as_ref().and_then(|path| {
+                if let Some((cached, icon)) = cover_cache.as_ref() {
+                    if cached == path {
+                        return icon.clone();
+                    }
+                }
+                let icon = cover_icon(path);
+                cover_cache = Some((path.clone(), icon.clone()));
+                icon
+            });
+            caption_item.set_icon(cover);
+        }
 
-        toggle_item.set_text(if state.playing {
-            language.text("暂停")
-        } else {
-            language.text("播放")
-        });
-        prev_item.set_text(language.text("上一首"));
-        next_item.set_text(language.text("下一首"));
-        show_item.set_text(language.text("显示主窗口"));
-        quit_item.set_text(language.text("退出"));
-        // tooltip 跟菜单那行一致，悬停图标就能看到在放什么。
-        let _ = tray.set_tooltip(Some(caption));
+        let lang_changed = last_language != Some(language);
+        if lang_changed || last_playing != Some(state.playing) {
+            toggle_item.set_text(if state.playing {
+                language.text("暂停")
+            } else {
+                language.text("播放")
+            });
+            last_playing = Some(state.playing);
+        }
+        if lang_changed {
+            prev_item.set_text(language.text("上一首"));
+            next_item.set_text(language.text("下一首"));
+            show_item.set_text(language.text("显示主窗口"));
+            quit_item.set_text(language.text("退出"));
+            last_language = Some(language);
+        }
     }
 }
 

@@ -103,23 +103,16 @@ struct Media {
 
 struct Attached {
     media: RefCell<Media>,
-    /// 媒体控件挂在哪块 HWND 上；主窗口关闭重开后要换到新句柄。
-    hwnd: Option<*mut c_void>,
 }
 
 impl Global for Attached {}
 
 /// 注册系统媒体控制。窗口建好之后调用（Windows 的 SMTC 需要 HWND）。
 ///
+/// 每次新建主窗口都重新挂载：Windows 关闭重开窗口可能复用同一个 HWND 数值，
+/// 若按句柄去重会跳过重挂，导致媒体控制继续指向已销毁的旧窗口状态。
 /// 注册失败只记日志：拿不到媒体面板不该影响播放。
 pub fn attach(hwnd: Option<*mut c_void>, cx: &mut App) {
-    // 同一个 HWND 重复调用直接返回；主窗口关闭重开后句柄变了，要重新挂。
-    if cx
-        .try_global::<Attached>()
-        .is_some_and(|attached| attached.hwnd == hwnd)
-    {
-        return;
-    }
     let (sender, commands) = std::sync::mpsc::channel::<Command>();
     let controls = match Controls::new(hwnd, sender, cx) {
         Ok(controls) => controls,
@@ -143,7 +136,6 @@ pub fn attach(hwnd: Option<*mut c_void>, cx: &mut App) {
             published_playback: None,
             last_position: 0.0,
         }),
-        hwnd,
     });
 }
 

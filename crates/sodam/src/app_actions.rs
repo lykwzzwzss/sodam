@@ -661,7 +661,13 @@ fn finished_event_is_current(
 ) -> bool {
     let stale_finished = seek_seq != *last_seek_seq;
     *last_seek_seq = seek_seq;
-    let current = finished_seq != *last_finished_seq && !stale_finished;
+    if stale_finished {
+        // 作废的事件也要推进 last_finished_seq，否则下一拍 seek_seq 没再变时
+        // 同一个旧 finished_seq 会重新返回 true，错误地触发切歌。
+        *last_finished_seq = finished_seq;
+        return false;
+    }
+    let current = finished_seq != *last_finished_seq;
     // 只消费一次：成功处理过完成事件后回写，否则已上报的 finished 会在
     // 下一页心跳里继续返回 true，自动切换到下一首。
     if current {
@@ -707,23 +713,29 @@ mod tests {
         let mut last_seek = 0u64;
 
         // UI 上一拍还停在 seek_seq=0；这一拍看到 (finished=1, seek=1)。
-        // seek 序号变了 → 完成事件发生在 seek 之前，作废，不推进队列。
+        // seek 序号变了 → 完成事件发生在 seek 之前，作废并消费序号，不推进队列。
         assert!(!finished_event_is_current(
             1,
             1,
             &mut last_finished,
             &mut last_seek
         ));
-        // 此后完成序号到达 last_finished：正常消费一次，然后失效。
-        // （作废事件不回写 last_finished：防重复推进由 pending_track/play_seq 负责。）
+        // 后续心跳里仍是同一个旧 finished_seq=1：保持作废，不再触发切歌。
+        assert!(!finished_event_is_current(
+            1,
+            1,
+            &mut last_finished,
+            &mut last_seek
+        ));
+        // seek 之后新产生的完成事件（finished=2）：正常消费一次，然后失效。
         assert!(finished_event_is_current(
-            1,
+            2,
             1,
             &mut last_finished,
             &mut last_seek
         ));
         assert!(!finished_event_is_current(
-            1,
+            2,
             1,
             &mut last_finished,
             &mut last_seek

@@ -118,7 +118,7 @@ impl Root {
     /// 锚点是**英文文本块的中心**，不是整行几何中心：译文显隐、行高变化都不会
     /// 让正在看的英文上下跳。内容顶部留了半个视口的空白，所以目标偏移就是
     /// `行累计高度 + 英文块中心`。和滚轮共用同一套弹簧，换行时连续滑动。
-    pub(crate) fn tick_lyrics_center(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn tick_lyrics_center(&mut self, window: &mut Window) {
         if !self.player_view_open {
             self.lyrics_scroll_line = None;
             return;
@@ -172,17 +172,17 @@ impl Root {
         let adjacent = self
             .lyrics_prev_active
             .is_some_and(|prev| (1..=4).contains(&index.abs_diff(prev)));
+        // 只检查上一段实际跨度，避免下一句的紧凑连唱误伤当前行的正常交错滚动。
         let normal_interval = self.lyrics.as_ref().is_some_and(|lyrics| {
             let at = lyrics.lines.get(index).and_then(|line| line.at_ms);
-            let previous = index
-                .checked_sub(1)
-                .and_then(|index| lyrics.lines.get(index))
+            let previous = self
+                .lyrics_prev_active
+                .and_then(|prev| lyrics.lines.get(prev))
                 .and_then(|line| line.at_ms);
-            let next = lyrics.lines.get(index + 1).and_then(|line| line.at_ms);
-            [previous.zip(at), at.zip(next)]
-                .into_iter()
-                .flatten()
-                .all(|(start, end)| end.saturating_sub(start) >= 320)
+            match (previous, at) {
+                (Some(start), Some(end)) => end.saturating_sub(start) >= 280,
+                _ => true,
+            }
         });
         self.lyrics_scroll_stagger = (line_changed
             && needs_nudge
@@ -192,14 +192,13 @@ impl Root {
             && normal_interval
             && self
                 .lyrics_switch_at
-                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(120))
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(260))
             && !self
                 .lyrics_last_seek
                 .is_some_and(|at| now.duration_since(at) < Duration::from_millis(400)))
         .then_some((now, delta));
 
         window.request_animation_frame();
-        cx.notify();
     }
 
     /// 设置页二级导航点击：平滑滚动到对应分组卡片。
@@ -210,7 +209,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.settings_active_section = section_index;
-        self.settings_scroll_lock_until = Some(Instant::now() + Duration::from_millis(650));
+        // 软弹簧长距离跳转约需 0.9–1.1s 收敛，锁定时长需覆盖整段滑行避免中途误切高亮。
+        self.settings_scroll_lock_until = Some(Instant::now() + Duration::from_millis(1200));
         let handle = self.settings_scroll.clone();
         let max = smooth_scroll::max_of(&handle);
         if max > 0.0 {
@@ -288,12 +288,14 @@ impl Root {
         let mut settings_moved = false;
         for (key, slot) in self.scroll_anims.iter_mut() {
             if let Some(scrolled) = slot.anim.step(now) {
-                smooth_scroll::apply(&slot.handle, scrolled);
-                running |= slot.anim.is_running();
-                if *key == "settings-scroll" {
-                    settings_moved = true;
+                if (scrolled - smooth_scroll::read(&slot.handle)).abs() > 0.001 {
+                    smooth_scroll::apply(&slot.handle, scrolled);
+                    if *key == "settings-scroll" {
+                        settings_moved = true;
+                    }
                 }
             }
+            running |= slot.anim.is_running();
         }
         if settings_moved {
             self.sync_settings_section();

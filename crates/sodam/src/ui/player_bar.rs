@@ -17,7 +17,7 @@ use crate::ui::{icons, theme};
 const VOLUME_TRACK_W: f32 = 96.0;
 const VOLUME_THUMB: f32 = 10.0;
 
-/// 小型图标按钮：播放条/抽屉的通用探头。hover 120ms 淡入，点击回调由调用方挂。
+/// 小型图标按钮：播放条/抽屉的通用探头。hover 按 `duration::HOVER`（160ms）淡入，点击回调由调用方挂。
 fn icon_button(
     id: &'static str,
     icon: &'static str,
@@ -146,7 +146,7 @@ fn cover_thumb(root: &mut Root, cx: &mut Context<Root>) -> impl IntoElement {
     let cover = root
         .player_bar_cover()
         .or_else(|| root.playlist_art.as_ref().map(|art| art.cover_path.clone()));
-    // 切歌时双层交叉淡化：旧封面在下、新封面 240ms 淡入。
+    // 切歌时双层交叉淡化：旧封面在下、新封面按 `duration::COVER_SMALL`（340ms）淡入。
     root.bar_cover_fade.update(cover);
     let placeholder = div()
         .absolute()
@@ -168,7 +168,7 @@ fn cover_thumb(root: &mut Root, cx: &mut Context<Root>) -> impl IntoElement {
         "bar-cover",
         &root.bar_cover_fade,
         motion::duration::COVER_SMALL,
-        4.0,
+        theme::radius::ART_SM,
         placeholder,
     );
     let hover_fade = root.hovers.get("player-cover-hover");
@@ -215,7 +215,7 @@ fn cover_thumb(root: &mut Root, cx: &mut Context<Root>) -> impl IntoElement {
         .relative()
         .flex_none()
         .size(px(size))
-        .rounded(px(4.0))
+        .rounded(px(theme::radius::ART_SM))
         .overflow_hidden()
         .cursor_pointer()
         .on_hover(Root::hover_listener(cx, "player-cover-hover"))
@@ -243,7 +243,8 @@ fn volume_slider(root: &Root, cx: &mut Context<Root>) -> impl IntoElement {
             .ok()
             .and_then(|value| value.map(|rect| f32::from(rect.left())))
             .unwrap_or(0.0);
-        let ratio = ((x - left) / VOLUME_TRACK_W).clamp(0.0, 1.0);
+        let ratio =
+            ((x - left - VOLUME_THUMB * 0.5) / (VOLUME_TRACK_W - VOLUME_THUMB)).clamp(0.0, 1.0);
         root.set_volume(ratio);
         cx.notify();
     };
@@ -354,7 +355,7 @@ fn top_progress(
         .size(px(10.0))
         .rounded_full()
         .bg(theme::text());
-    // 悬停圆点 100ms 淡入、离开 120ms 淡出；拖动时位置仍然完全跟手。
+    // 悬停圆点按 `duration::HOVER`（160ms）淡入/淡出；拖动时位置仍然完全跟手。
     let dot = if hover_fade.seq == 0 {
         dot.opacity(if hover_fade.hovered { 1.0 } else { 0.0 })
             .into_any_element()
@@ -490,7 +491,7 @@ pub fn render(root: &mut Root, cx: &mut Context<Root>) -> impl IntoElement {
         .as_ref()
         .map(|track| track.album.clone())
         .unwrap_or_default();
-    // 切歌时标题/歌手做 180ms 交叉淡化，方向由上一首/下一首决定。
+    // 切歌时标题/歌手按 `duration::CONTENT`（220ms）交叉淡化，方向由上一首/下一首决定。
     root.note_track_text(&title, &artist, &album);
     let text_swap = root
         .track_text_swap
@@ -518,7 +519,7 @@ pub fn render(root: &mut Root, cx: &mut Context<Root>) -> impl IntoElement {
     } else {
         0.0
     };
-    // 播放/暂停、静音、播放模式图标：状态切换时交叉淡化（140ms）。
+    // 播放/暂停、静音、播放模式图标：状态切换时按 `duration::ICON`（200ms）交叉淡化。
     let playing = snapshot.playing;
     if root.play_icon_shown != playing {
         root.play_icon_shown = playing;
@@ -754,7 +755,8 @@ pub fn render(root: &mut Root, cx: &mut Context<Root>) -> impl IntoElement {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(theme::size::CONTROL))
+                        .h(px(40.0))
+                        .min_w(px(40.0))
                         .px(px(theme::space::SM))
                         .rounded(px(theme::radius::ROW))
                         .cursor_pointer()
@@ -1007,11 +1009,11 @@ pub(crate) fn queue_drawer(root: &mut Root, cx: &mut Context<Root>) -> impl Into
     let np_current = root.now_playing_fade.current.clone();
     let np_previous = root.now_playing_fade.previous.clone();
     let np_t = root.now_playing_fade.progress();
-    // 删除后的退出/归位动画只活 240ms；过期后不再渲染幽灵层。
+    // 删除后的退出/归位动画过期后不再渲染幽灵层。
     let recent_removal = root
         .queue_removal
         .as_ref()
-        .filter(|removal| removal.at.elapsed() < std::time::Duration::from_millis(240));
+        .filter(|removal| removal.at.elapsed() < motion::duration::QUEUE_REMOVAL_GUARD);
     let reflow = recent_removal.map(|removal| (removal.epoch, removal.slot));
 
     let list = uniform_list("queue-drawer-list", count, move |range, _window, _cx| {
@@ -1035,7 +1037,7 @@ pub(crate) fn queue_drawer(root: &mut Root, cx: &mut Context<Root>) -> impl Into
                         let duration = track.duration_label();
                         let entity = entity.clone();
                         let hover_entity = entity.clone();
-                        // 「正在播放」高亮：旧行 160ms 淡出、新行淡入，底色和标题一起变。
+                        // 「正在播放」高亮：旧行/新行按 `duration::PLAYING`（200ms）交叉淡化，底色和标题一起变。
                         let strength = playing_strength(
                             np_current.as_deref(),
                             np_previous.as_deref(),
@@ -1389,7 +1391,7 @@ pub(crate) fn queue_drawer(root: &mut Root, cx: &mut Context<Root>) -> impl Into
                         )
                         .child(root.tr("从队列移除")),
                 );
-            // 菜单 160ms 从点击位置放大淡入；关闭时 90ms 回缩淡出。
+            // 菜单按 `MENU_IN`（220ms）放大淡入；关闭时按 `MENU_OUT`（150ms）回缩淡出。
             let menu_el = if menu_closing {
                 menu_el
                     .with_animation(

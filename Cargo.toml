@@ -3,12 +3,11 @@ resolver = "2"
 members = ["crates/sodam", "crates/sodam-core"]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/sodahub-org/sodam"
-authors = ["sodahub-org"]
 
 [workspace.dependencies]
 # sodahub-org/gpui：fork 自 sonorahq/gpui（Zed gpui 新代码库），

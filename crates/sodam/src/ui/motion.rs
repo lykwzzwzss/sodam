@@ -65,16 +65,21 @@ pub mod duration {
     pub const COVER_SMALL: Duration = Duration::from_millis(340);
     /// 缩略图从占位变成封面。
     pub const THUMB: Duration = Duration::from_millis(160);
-    /// 歌词换行：当前行放大/变亮（跟拍感更利落）。
-    pub const LYRIC: Duration = Duration::from_millis(320);
+    /// 歌词换行：当前行放大/变亮（与 250ms 换行提前量配对，首字开口时基本落稳）。
+    pub const LYRIC: Duration = Duration::from_millis(260);
     /// 上一行歌词退场（比进入略快，视线已经移到新行）。
-    pub const LYRIC_OUT: Duration = Duration::from_millis(290);
+    pub const LYRIC_OUT: Duration = Duration::from_millis(240);
     /// 译文亮度跟随换行（字号不变，只变颜色）。
     pub const LYRIC_TRANSLATION: Duration = Duration::from_millis(360);
     /// 译文显示/隐藏：渐隐渐显 + 4px 位移，歌词位置保持稳定。
     pub const LYRIC_TRANSLATION_TOGGLE: Duration = Duration::from_millis(420);
     /// 整块歌词首次加载/切歌淡入。
     pub const LYRIC_LOAD: Duration = Duration::from_millis(450);
+    /// 队列移除后的退出/归位动画保护窗口。
+    pub const QUEUE_REMOVAL_GUARD: Duration = Duration::from_millis(240);
+    /// 任务栏播放条显隐淡入淡出。
+    #[cfg(target_os = "windows")]
+    pub const TASKBAR_FADE: Duration = Duration::from_millis(250);
     /// 任务栏播放条第二行（歌词/歌手）换行的交叉淡化。
     #[cfg(target_os = "windows")]
     pub const TASKBAR_LYRIC: Duration = Duration::from_millis(280);
@@ -195,7 +200,7 @@ impl HoverStates {
     }
 }
 
-/// 悬停底色层：绝对定位铺满父元素，进入 120ms 淡入、离开 120ms 淡出。
+/// 悬停底色层：绝对定位铺满父元素，进入/离开均按 `duration::HOVER`（160ms）淡入淡出。
 ///
 /// 调用方把这一层放在内容的**前面**（GPUI 按子元素顺序绘制），
 /// 父元素需要 `relative()`。
@@ -319,7 +324,7 @@ impl CoverFade {
 
 /// 生成封面层的元素（从下到上），调用方放进一个 `relative()` 的容器里。
 ///
-/// - 有新封面：旧封面（或占位）在下，新封面 280ms 淡入 + 0.985→1 轻微放大；
+/// - 有新封面：旧封面（或占位）在下，新封面淡入 + 0.985→1 轻微放大（时长由调用方传入 `duration::COVER` / `COVER_SMALL`）；
 /// - 新封面为空：占位在下，旧封面在上 1→0 淡出；
 /// - 首帧：占位 + 新封面淡入。
 pub(crate) fn cover_layers(
