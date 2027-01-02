@@ -220,7 +220,7 @@ fn show_window(cx: &mut App, app: &Entity<app::Root>) {
     // 旧窗口关闭时鼠标停在关闭按钮上，hover 出去的信号不会再来了；
     // 不清理的话新窗口一打开关闭按钮还是红的。
     app.update(cx, |root, cx| {
-        root.hovers.clear();
+        root.motion.hovers.clear();
         cx.notify();
     });
     let mut activated = false;

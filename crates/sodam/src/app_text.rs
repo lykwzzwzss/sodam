@@ -105,9 +105,9 @@ pub fn focus_bindings() -> Vec<KeyBinding> {
 impl Root {
     fn edit_text(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut TextField) -> bool) {
         let now = Self::search_edit_time();
-        self.search_field.begin_edit();
-        let changed = edit(&mut self.search_field);
-        self.search_field.end_edit(now);
+        self.shell.search_field.begin_edit();
+        let changed = edit(&mut self.shell.search_field);
+        self.shell.search_field.end_edit(now);
         if changed {
             cx.notify();
         }
@@ -121,13 +121,13 @@ impl Root {
     }
 
     pub(crate) fn text_undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_field.undo() {
+        if self.shell.search_field.undo() {
             cx.notify();
         }
     }
 
     pub(crate) fn text_redo(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_field.redo() {
+        if self.shell.search_field.redo() {
             cx.notify();
         }
     }
@@ -264,14 +264,14 @@ impl Root {
     }
 
     pub(crate) fn text_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.search_field.selected_text();
+        let selected = self.shell.search_field.selected_text();
         if !selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
         }
     }
 
     pub(crate) fn text_cut(&mut self, _: &Cut, _window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.search_field.selected_text();
+        let selected = self.shell.search_field.selected_text();
         if selected.is_empty() {
             return;
         }
@@ -293,15 +293,15 @@ impl Root {
 
     /// Esc：先撤 IME 组合，再折叠选区，最后清空查询/退出聚焦。
     pub(crate) fn text_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_field.clear_marked() {
+        if self.shell.search_field.clear_marked() {
             cx.notify();
             return;
         }
-        if self.search_field.collapse_selection() {
+        if self.shell.search_field.collapse_selection() {
             cx.notify();
             return;
         }
-        if !self.search_field.is_empty() {
+        if !self.shell.search_field.is_empty() {
             self.edit_text(cx, |field| field.clear());
             return;
         }
@@ -316,12 +316,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.search_focus, cx);
+        window.focus(&self.shell.search_focus, cx);
         cx.notify();
     }
 
     fn search_input_focused(&self, window: &Window) -> bool {
-        self.search_focus.is_focused(window)
+        self.shell.search_focus.is_focused(window)
     }
 }
 
@@ -336,9 +336,9 @@ impl EntityInputHandler for Root {
         if !self.search_input_focused(window) {
             return None;
         }
-        let range = self.search_field.byte_range_from_utf16(range_utf16);
-        actual_range.replace(self.search_field.utf16_range_from_byte(range.clone()));
-        Some(self.search_field.slice(range))
+        let range = self.shell.search_field.byte_range_from_utf16(range_utf16);
+        actual_range.replace(self.shell.search_field.utf16_range_from_byte(range.clone()));
+        Some(self.shell.search_field.slice(range))
     }
 
     fn selected_text_range(
@@ -352,9 +352,10 @@ impl EntityInputHandler for Root {
         }
         Some(UTF16Selection {
             range: self
+                .shell
                 .search_field
-                .utf16_range_from_byte(self.search_field.selection_range()),
-            reversed: self.search_field.is_reversed(),
+                .utf16_range_from_byte(self.shell.search_field.selection_range()),
+            reversed: self.shell.search_field.is_reversed(),
         })
     }
 
@@ -366,13 +367,14 @@ impl EntityInputHandler for Root {
         if !self.search_input_focused(window) {
             return None;
         }
-        self.search_field
+        self.shell
+            .search_field
             .marked()
-            .map(|range| self.search_field.utf16_range_from_byte(range))
+            .map(|range| self.shell.search_field.utf16_range_from_byte(range))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_field.clear_marked() {
+        if self.shell.search_field.clear_marked() {
             cx.notify();
         }
     }
@@ -387,11 +389,11 @@ impl EntityInputHandler for Root {
         if !self.search_input_focused(window) {
             return;
         }
-        let range = range_utf16.map(|range| self.search_field.byte_range_from_utf16(range));
+        let range = range_utf16.map(|range| self.shell.search_field.byte_range_from_utf16(range));
         let now = Self::search_edit_time();
-        self.search_field.begin_edit();
-        self.search_field.replace(range, text);
-        self.search_field.end_edit(now);
+        self.shell.search_field.begin_edit();
+        self.shell.search_field.replace(range, text);
+        self.shell.search_field.end_edit(now);
         cx.notify();
     }
 
@@ -406,11 +408,11 @@ impl EntityInputHandler for Root {
         if !self.search_input_focused(window) {
             return;
         }
-        let range = range_utf16.map(|range| self.search_field.byte_range_from_utf16(range));
+        let range = range_utf16.map(|range| self.shell.search_field.byte_range_from_utf16(range));
         let now = Self::search_edit_time();
-        self.search_field.begin_edit();
-        self.search_field.replace_and_mark(range, new_text);
-        self.search_field.end_edit(now);
+        self.shell.search_field.begin_edit();
+        self.shell.search_field.replace_and_mark(range, new_text);
+        self.shell.search_field.end_edit(now);
         cx.notify();
     }
 
@@ -422,7 +424,7 @@ impl EntityInputHandler for Root {
         _cx: &mut Context<Self>,
     ) -> Option<gpui::Bounds<gpui::Pixels>> {
         // 候选窗贴在搜索框下方即可；逐字定位需要完整排版，搜索框不需要那么精确。
-        Some(self.search_bounds.get().unwrap_or(element_bounds))
+        Some(self.shell.search_bounds.get().unwrap_or(element_bounds))
     }
 
     fn character_index_for_point(
@@ -431,7 +433,11 @@ impl EntityInputHandler for Root {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.search_field.byte_to_utf16(self.search_field.len()))
+        Some(
+            self.shell
+                .search_field
+                .byte_to_utf16(self.shell.search_field.len()),
+        )
     }
 
     fn set_selected_text_range(
@@ -440,8 +446,8 @@ impl EntityInputHandler for Root {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.search_field.byte_range_from_utf16(range_utf16);
-        self.search_field.set_position(range.end, range.start);
+        let range = self.shell.search_field.byte_range_from_utf16(range_utf16);
+        self.shell.search_field.set_position(range.end, range.start);
         cx.notify();
     }
 
@@ -450,7 +456,7 @@ impl EntityInputHandler for Root {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.search_field.utf16_len())
+        Some(self.shell.search_field.utf16_len())
     }
 
     fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {

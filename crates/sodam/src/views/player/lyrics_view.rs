@@ -1,13 +1,4 @@
-//! 「正在播放」页：左侧大封面 + 曲目信息，右侧同步歌词。
-//!
-//! 版式对齐汽水音乐播放页：内容整体居中，封面 360、间距 56、歌词面板 560。
-//! 封面来自内嵌图片，歌词来自内嵌标签或同名 .lrc；两者都在后台线程准备。
-//!
-//! 歌词不是静态列表：当前行放大加粗、上下行随距离缩小；行内按字符/单词
-//! 从左到右染色。英文按「当前行字号」预计算平衡断句，行高随内容和译文行数
-//! 变化；滚动锚点固定在当前英文文本块的中心，译文显隐不会带动英文位置。
-
-use std::ops::Range;
+//! 歌词面板渲染：平滑滚动跟随、逐字/逐词扫色、立体透视与调试延迟微调条。
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,253 +6,13 @@ use gpui::{
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Window,
 };
 
-use crate::app::{
-    line_progress, lyric_tokens, word_span_linear, word_span_progress, LyricToken, Root,
-};
+use crate::app::{line_progress, word_span_linear, word_span_progress, Root};
 use crate::ui::{icons, motion, theme};
-use sodam_core::lyrics::Lyrics;
 
-/// 没有排版缓存时的回退行高（首帧/旧数据），实际行高由 [`LyricsLayout`] 给出。
-pub(crate) const LYRIC_ROW_H: f32 = 64.0;
-/// 播放页左侧封面与歌词之间的间距。
-const PLAYER_GAP: f32 = 56.0;
-/// 歌词面板的最大宽度。
-const LYRIC_PANEL_W: f32 = 560.0;
-/// 主歌词字号：普通行 / 当前行。
-///
-/// 换行断点永远按当前行字号（较大的那个）测量，放大时不会重新断行。
-/// 歌词字体与行高规格：由设置的「字体大小」和「字体粗细」派生。
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LyricTypography {
-    size: u16,
-    weight: u16,
-}
-
-impl LyricTypography {
-    fn from_settings(settings: &sodam_core::config::Settings) -> Self {
-        Self {
-            size: settings.lyrics_font_size,
-            weight: settings.lyrics_font_weight,
-        }
-    }
-
-    fn base_size(self) -> f32 {
-        self.active_size() * 0.77
-    }
-
-    fn active_size(self) -> f32 {
-        f32::from(self.size)
-    }
-
-    fn english_line_h(self) -> f32 {
-        (self.active_size() * 1.3).ceil()
-    }
-
-    fn translation_size(self) -> f32 {
-        (self.active_size() * 0.54).round().max(10.0)
-    }
-
-    fn translation_line_h(self) -> f32 {
-        (self.translation_size() * 1.35).ceil()
-    }
-
-    fn weight(self) -> gpui::FontWeight {
-        gpui::FontWeight(f32::from(self.weight))
-    }
-}
-
-const LYRIC_BLOCK_GAP: f32 = 5.0;
-const LYRIC_ROW_PAD: f32 = 12.0;
-/// 译文显隐时向下/向上的位移。
-const TRANSLATION_SHIFT: f32 = 4.0;
-pub(crate) fn player_view(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> AnyElement {
-    let track = root
-        .pending_track
-        .clone()
-        .or_else(|| root.queue.current().cloned());
-    let Some(track) = track else {
-        return div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(theme::Text::Body.size())
-            .text_color(theme::text_muted())
-            .child(root.tr("还没有开始播放"))
-            .with_animation(
-                "player-empty",
-                motion::standard(motion::duration::STATE),
-                |this, delta| this.opacity(delta),
-            )
-            .into_any_element();
-    };
-
-    // 播放页与播放栏共用同一份文字交换状态：两边同时开始交叉淡化。
-    root.note_track_text(&track.title, &track.artist, &track.album);
-    let text_swap = root
-        .track_text_swap
-        .as_ref()
-        .filter(|swap| swap.active())
-        .map(|swap| {
-            (
-                swap.from_title.clone(),
-                swap.from_artist.clone(),
-                swap.from_album.clone(),
-                swap.seq,
-                swap.direction,
-            )
-        });
-    // 大封面双层交叉淡化：旧封面保持显示，新封面按 `duration::COVER`（420ms）淡入 + 0.985→1 放大。
-    let cover = root.now_playing_cover();
-    root.page_cover_fade.update(cover);
-    let cover_placeholder = div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme::surface_elevated())
-        .child(
-            svg()
-                .path(icons::path("music"))
-                .size(px(72.0))
-                .text_color(theme::text_faint()),
-        )
-        .into_any_element();
-    let mut cover_element = div()
-        .relative()
-        .size(px(theme::HERO_COVER))
-        .rounded(px(theme::radius::ART))
-        .overflow_hidden()
-        .shadow_lg();
-    for layer in motion::cover_layers(
-        "page-hero",
-        &root.page_cover_fade,
-        motion::duration::COVER,
-        theme::radius::ART,
-        cover_placeholder,
-    ) {
-        cover_element = cover_element.child(layer);
-    }
-    let cover_block = div()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(theme::space::XL))
-        .flex_none()
-        .child(cover_element)
-        .child({
-            let title_style = |text: String| -> AnyElement {
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(px(26.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(text)
-                    .into_any_element()
-            };
-            let artist_style = |text: String| -> AnyElement {
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(theme::Text::Body.size())
-                    .text_color(theme::text_muted())
-                    .child(text)
-                    .into_any_element()
-            };
-            let album_style = |text: String| -> AnyElement {
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(theme::Text::Small.size())
-                    .text_color(theme::text_faint())
-                    .child(text)
-                    .into_any_element()
-            };
-            let new_title = title_style(track.title.clone());
-            let new_artist = artist_style(track.artist.clone());
-            let new_album = album_style(track.album.clone());
-            let mut info = div()
-                .w_full()
-                .max_w(px(theme::HERO_COVER))
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(theme::space::SM));
-            info = info.child(match &text_swap {
-                Some((from, _, _, seq, direction)) => motion::crossfade_text(
-                    "page-title",
-                    *seq,
-                    Some(title_style(from.clone())),
-                    new_title,
-                    motion::duration::CONTENT,
-                    4.0 * direction,
-                ),
-                None => new_title,
-            });
-            info = info.child(match &text_swap {
-                Some((_, from, _, seq, direction)) => motion::crossfade_text(
-                    "page-artist",
-                    *seq,
-                    Some(artist_style(from.clone())),
-                    new_artist,
-                    motion::duration::CONTENT,
-                    4.0 * direction,
-                ),
-                None => new_artist,
-            });
-            if !track.album.trim().is_empty() {
-                info = info.child(match &text_swap {
-                    Some((_, _, from, seq, direction)) if !from.trim().is_empty() => {
-                        motion::crossfade_text(
-                            "page-album",
-                            *seq,
-                            Some(album_style(from.clone())),
-                            new_album,
-                            motion::duration::CONTENT,
-                            4.0 * direction,
-                        )
-                    }
-                    _ => new_album,
-                });
-            }
-            info
-        });
-
-    let lyrics = lyrics_panel(root, window, cx);
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(PLAYER_GAP))
-        .size_full()
-        .px(px(theme::space::XXL))
-        .child(cover_block)
-        .child(lyrics)
-        .into_any_element()
-}
-
-/// 歌词面板宽度：与 `player_view` 的布局算式一致，换行测量使用同一宽度。
-fn lyrics_panel_width(window: &Window) -> f32 {
-    let viewport = f32::from(window.viewport_size().width);
-    (viewport - theme::SIDEBAR_W - theme::space::XXL * 2.0 - theme::HERO_COVER - PLAYER_GAP)
-        .clamp(280.0, LYRIC_PANEL_W)
-}
-
-struct LyricTextLine {
-    text: gpui::SharedString,
-    width: f32,
-    tokens: Vec<LyricToken>,
-    /// 与 `tokens` 一一对应的真实 `(start_ms, end_ms)`（仅逐字 `.ttml` 行提供）。
-    token_times: Option<Vec<(u64, u64)>>,
-    /// 与 `tokens` 一一对应的累计前缀整形像素宽度（仅逐字 `.ttml` 行提供，消除宽窄字母错位）。
-    token_ends: Option<Vec<f32>>,
-}
+use super::lyrics_layout::{ensure_lyrics_layout, LyricTextLine};
+use super::{
+    lyrics_panel_width, LyricTypography, LYRIC_BLOCK_GAP, LYRIC_ROW_PAD, TRANSLATION_SHIFT,
+};
 
 /// 歌词移动较慢，设备像素取整会让列表在减速时一格一格跳。
 struct FractionalLyrics(AnyElement);
@@ -324,202 +75,9 @@ impl Element for FractionalLyrics {
     }
 }
 
-/// 一行歌词的预计算排版。
-struct LyricsRow {
-    /// 主歌词按平衡断句拆成若干行，保留整行整形宽度用于扫色。
-    english: Vec<LyricTextLine>,
-    /// 译文按面板宽度拆行；没有译文时是空串占位（高度仍然保留）。
-    translation: Vec<String>,
-    /// 整行高度（含上下内边距）。
-    height: f32,
-    /// 英文文本块高度。
-    english_h: f32,
-    /// 译文块高度；没有译文时为 0。
-    translation_h: f32,
-    /// 行首相对歌词内容顶部的累计偏移。
-    offset: f32,
-}
-
-/// 整首歌的歌词排版缓存。滚动锚点、行高、断句都从这里读。
-pub(crate) struct LyricsLayout {
-    key: (u64, u32, u16, u16),
-    rows: Vec<LyricsRow>,
-    has_translation: bool,
-}
-
-impl LyricsLayout {
-    fn build(
-        lyrics: &Lyrics,
-        width: f32,
-        typo: LyricTypography,
-        window: &Window,
-        key: (u64, u32, u16, u16),
-    ) -> Self {
-        let available = (width - theme::space::SM * 2.0).max(120.0);
-        let has_translation = lyrics.lines.iter().any(|line| {
-            line.translation
-                .as_deref()
-                .is_some_and(|translation| !translation.trim().is_empty())
-        });
-        let style = window.text_style();
-        let system = window.text_system();
-        let measure = |text: &str, size: f32, weight: gpui::FontWeight| -> f32 {
-            let mut run = style.to_run(text.len());
-            run.font.weight = weight;
-            f32::from(system.layout_line(text, px(size), &[run], None).width)
-        };
-
-        let active_size = typo.active_size();
-        let active_weight = typo.weight();
-        let trans_size = typo.translation_size();
-        let english_line_h = typo.english_line_h();
-        let trans_line_h = typo.translation_line_h();
-
-        let mut rows = Vec::with_capacity(lyrics.lines.len());
-        let mut offset = 0.0;
-        for line in &lyrics.lines {
-            let word_chars: Option<Vec<(u64, u64)>> = line.words.as_deref().and_then(|words| {
-                let mut out = Vec::new();
-                for w in words {
-                    let non_ws = w.text.chars().filter(|ch| !ch.is_whitespace()).count();
-                    for _ in 0..non_ws {
-                        out.push((w.start_ms, w.end_ms));
-                    }
-                }
-                (!out.is_empty()).then_some(out)
-            });
-            let mut word_cursor = 0usize;
-
-            let english_tokens = split_overlong(lyric_tokens(&line.text), available, |text| {
-                measure(text, active_size, active_weight)
-            });
-            let english_ranges = wrap_tokens(&english_tokens, available, &|text| {
-                measure(text, active_size, active_weight)
-            });
-            let english: Vec<_> = english_ranges
-                .into_iter()
-                .map(|range| {
-                    let tokens = english_tokens[range].to_vec();
-                    let text: String = tokens.iter().map(|token| token.text.as_str()).collect();
-                    let line_width = measure(&text, active_size, active_weight);
-                    let (token_times, token_ends) = if let Some(ref wc) = word_chars {
-                        let mut times = Vec::with_capacity(tokens.len());
-                        let mut ends = Vec::with_capacity(tokens.len());
-                        let mut byte_end = 0usize;
-                        for token in &tokens {
-                            let n_chars =
-                                token.text.chars().filter(|ch| !ch.is_whitespace()).count();
-                            let span = if n_chars > 0 && word_cursor < wc.len() {
-                                let start_idx = word_cursor;
-                                let end_idx = (word_cursor + n_chars).min(wc.len());
-                                word_cursor = end_idx;
-                                (wc[start_idx].0, wc[end_idx - 1].1)
-                            } else if word_cursor > 0 && word_cursor <= wc.len() {
-                                let prev = wc[word_cursor - 1];
-                                (prev.1, prev.1)
-                            } else {
-                                (wc[0].0, wc[0].0)
-                            };
-                            times.push(span);
-                            byte_end += token.text.len();
-                            ends.push(measure(&text[..byte_end], active_size, active_weight));
-                        }
-                        (Some(times), Some(ends))
-                    } else {
-                        (None, None)
-                    };
-                    LyricTextLine {
-                        width: line_width,
-                        text: text.into(),
-                        tokens,
-                        token_times,
-                        token_ends,
-                    }
-                })
-                .collect();
-
-            let translation: Vec<String> = if has_translation {
-                let raw = line.translation.clone().unwrap_or_default();
-                let tokens = split_overlong(lyric_tokens(&raw), available, |text| {
-                    measure(text, trans_size, gpui::FontWeight::NORMAL)
-                });
-                wrap_tokens(&tokens, available, &|text| {
-                    measure(text, trans_size, gpui::FontWeight::NORMAL)
-                })
-                .into_iter()
-                .map(|range| {
-                    tokens[range]
-                        .iter()
-                        .map(|token| token.text.as_str())
-                        .collect()
-                })
-                .collect()
-            } else {
-                Vec::new()
-            };
-
-            let english_h = english.len().max(1) as f32 * english_line_h;
-            let translation_h = if has_translation {
-                translation.len().max(1) as f32 * trans_line_h
-            } else {
-                0.0
-            };
-            let height = LYRIC_ROW_PAD * 2.0
-                + english_h
-                + if has_translation {
-                    LYRIC_BLOCK_GAP + translation_h
-                } else {
-                    0.0
-                };
-            rows.push(LyricsRow {
-                english,
-                translation,
-                height,
-                english_h,
-                translation_h,
-                offset,
-            });
-            offset += height;
-        }
-
-        Self {
-            key,
-            rows,
-            has_translation,
-        }
-    }
-
-    /// 当前英文文本块中心相对歌词内容顶部的偏移。
-    pub(crate) fn anchor_offset(&self, index: usize) -> Option<f32> {
-        self.rows
-            .get(index)
-            .map(|row| row.offset + LYRIC_ROW_PAD + row.english_h * 0.5)
-    }
-}
-
-/// 歌词或面板宽度/字体设置变化时重建排版；同一份配置只算一次。
-fn ensure_lyrics_layout(
-    root: &mut Root,
-    lyrics: &Lyrics,
-    seq: u64,
-    width: f32,
-    typo: LyricTypography,
-    window: &Window,
-) {
-    let key = (seq, (width * 2.0).round() as u32, typo.size, typo.weight);
-    if root
-        .lyrics_layout
-        .as_ref()
-        .is_some_and(|layout| layout.key == key)
-    {
-        return;
-    }
-    root.lyrics_layout = Some(LyricsLayout::build(lyrics, width, typo, window, key));
-}
-
-fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> AnyElement {
-    let lyrics_seq = root.lyrics_seq;
-    let Some(lyrics) = root.lyrics.clone() else {
+pub(super) fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> AnyElement {
+    let lyrics_seq = root.lyrics.seq;
+    let Some(lyrics) = root.lyrics.data.clone() else {
         return div()
             .w(px(lyrics_panel_width(window)))
             .h_full()
@@ -557,20 +115,21 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
 
     let panel_w = lyrics_panel_width(window);
     let show_translation = root.settings.lyrics_translation;
-    let toggle_seq = root.lyrics_translation_seq;
+    let toggle_seq = root.lyrics.translation_seq;
     let toggle_target = f32::from(show_translation as u8);
     // 动画窗口结束后把起点对齐终点：页面重开/重绘不会重播。
     if toggle_seq > 0
         && root
-            .lyrics_translation_at
+            .lyrics
+            .translation_at
             .is_some_and(|at| at.elapsed() >= motion::duration::LYRIC_TRANSLATION_TOGGLE)
     {
-        root.lyrics_translation_from = toggle_target;
+        root.lyrics.translation_from = toggle_target;
     }
     let toggle_from = if toggle_seq == 0 {
         toggle_target
     } else {
-        root.lyrics_translation_from
+        root.lyrics.translation_from
     };
     let typo = LyricTypography::from_settings(&root.settings);
     let lyrics_blur = root.settings.lyrics_blur;
@@ -578,47 +137,50 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
     let lyrics_3d = root.settings.lyrics_3d_effect;
     let continuous_sweep = root.settings.lyrics_continuous_sweep;
     ensure_lyrics_layout(root, &lyrics, lyrics_seq, panel_w, typo, window);
-    let layout = root.lyrics_layout.as_ref().expect("刚刚建好");
+    let layout = root.lyrics.layout.as_ref().expect("刚刚建好");
     let has_translation = layout.has_translation;
 
     let synced = lyrics.synced;
-    let active = root.lyrics_active;
-    let prev_active = root.lyrics_prev_active;
-    let prev_growth = root.lyrics_prev_growth;
-    let anim_seq = root.lyrics_anim_seq;
+    let active = root.lyrics.active;
+    let prev_active = root.lyrics.prev_active;
+    let prev_growth = root.lyrics.prev_growth;
+    let anim_seq = root.lyrics.anim_seq;
     let translation_t = root
-        .lyrics_switch_at
+        .lyrics
+        .switch_at
         .map(|at| motion::progress(at, motion::duration::LYRIC_TRANSLATION))
         .unwrap_or(1.0);
     let out_t = root
-        .lyrics_switch_at
+        .lyrics
+        .switch_at
         .map(|at| motion::progress(at, motion::duration::LYRIC_OUT))
         .unwrap_or(1.0);
-    let in_growth = root.lyrics_switch_at.map_or(1.0, |at| {
+    let in_growth = root.lyrics.switch_at.map_or(1.0, |at| {
         motion::ease_in_out_cubic(motion::progress(at, motion::duration::LYRIC))
     });
     let out_growth = prev_growth * (1.0 - motion::ease_in_out_cubic(out_t));
     // 旧行只在换行后的退场窗口里保留「已唱完」样式；超时后切回普通样式，
     // 否则上一行会一直保持白色加粗，和上下文的层级对不上。
     let switch_recent = root
-        .lyrics_switch_at
+        .lyrics
+        .switch_at
         .is_some_and(|at| at.elapsed() < motion::duration::LYRIC_OUT);
     let raw_position_ms = (root.display_position_seconds().max(0.0) * 1000.0).round() as u64;
     #[cfg(debug_assertions)]
-    let position_ms = crate::app::apply_lyrics_offset(raw_position_ms, root.lyrics_debug_offset_ms);
+    let position_ms = crate::app::apply_lyrics_offset(raw_position_ms, root.lyrics.debug_offset_ms);
     #[cfg(not(debug_assertions))]
     let position_ms = raw_position_ms.saturating_sub(crate::app::WORD_AUDIO_LATENCY_MS);
     let pending_color = theme::lyrics_pending();
     let inactive_color = theme::lyrics_inactive();
     let sung_color = theme::lyrics_sung();
     let entity = cx.entity();
-    let hover_state = root.lyrics_hover;
-    let scroll_handle = root.lyrics_scroll.clone();
+    let hover_state = root.motion.lyrics_hover;
+    let scroll_handle = root.lyrics.scroll.clone();
     let now = std::time::Instant::now();
-    let reading = root.lyrics_hold_until.is_some_and(|until| now < until);
+    let reading = root.lyrics.hold_until.is_some_and(|until| now < until);
     let scroll_top = crate::ui::smooth_scroll::read(&scroll_handle);
     let stagger = lyrics_staggered
-        .then_some(root.lyrics_scroll_stagger)
+        .then_some(root.lyrics.scroll_stagger)
         .flatten()
         .map(|(at, delta)| (now.saturating_duration_since(at).as_secs_f32(), delta));
 
@@ -900,10 +462,10 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                             let next = if *hovered { Some(index) } else { None };
                             hover_entity.update(cx, |root, cx| {
                                 let changed = match next {
-                                    Some(_) => root.lyrics_hover.set(next),
+                                    Some(_) => root.motion.lyrics_hover.set(next),
                                     None => {
-                                        root.lyrics_hover.current == Some(index)
-                                            && root.lyrics_hover.set(None)
+                                        root.motion.lyrics_hover.current == Some(index)
+                                            && root.motion.lyrics_hover.set(None)
                                     }
                                 };
                                 if changed {
@@ -915,9 +477,9 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
                             let Some(at_ms) = at_ms else { return };
                             click_entity.update(cx, |root, cx| {
                                 // 用户主动点击歌词跳转时立刻解除滚轮跟随暂停，马上触发居中动画。
-                                root.lyrics_hold_until = None;
+                                root.lyrics.hold_until = None;
                                 root.seek_to_ms(at_ms);
-                                root.lyrics_scroll_line = None;
+                                root.lyrics.scroll_line = None;
                                 root.sync_lyrics_position(cx);
                                 cx.notify();
                             });
@@ -979,7 +541,7 @@ fn lyrics_panel(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> Any
     );
     #[cfg(debug_assertions)]
     {
-        let debug_offset_ms = root.lyrics_debug_offset_ms;
+        let debug_offset_ms = root.lyrics.debug_offset_ms;
         panel = panel.child(lyrics_debug_offset_bar(debug_offset_ms, cx));
     }
     panel
@@ -1016,8 +578,8 @@ fn lyrics_debug_offset_bar(offset_ms: i64, cx: &mut Context<Root>) -> AnyElement
             .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
             .on_click(move |_: &gpui::ClickEvent, _window, cx: &mut App| {
                 e.update(cx, |root, cx| {
-                    root.lyrics_debug_offset_ms =
-                        (root.lyrics_debug_offset_ms + delta).clamp(MIN_MS, MAX_MS);
+                    root.lyrics.debug_offset_ms =
+                        (root.lyrics.debug_offset_ms + delta).clamp(MIN_MS, MAX_MS);
                     cx.notify();
                 });
             })
@@ -1040,10 +602,10 @@ fn lyrics_debug_offset_bar(offset_ms: i64, cx: &mut Context<Root>) -> AnyElement
             move |event: &gpui::MouseDownEvent, _window, cx: &mut App| {
                 let x = f32::from(event.position.x);
                 track_entity.update(cx, |root, cx| {
-                    if let Some(left) = root.lyrics_debug_track_left {
+                    if let Some(left) = root.lyrics.debug_track_left {
                         let r = ((x - left) / TRACK_W).clamp(0.0, 1.0);
                         let raw = MIN_MS as f32 + r * (MAX_MS - MIN_MS) as f32;
-                        root.lyrics_debug_offset_ms = ((raw / 5.0).round() as i64) * 5;
+                        root.lyrics.debug_offset_ms = ((raw / 5.0).round() as i64) * 5;
                         cx.notify();
                     }
                 });
@@ -1055,10 +617,10 @@ fn lyrics_debug_offset_bar(offset_ms: i64, cx: &mut Context<Root>) -> AnyElement
             }
             let x = f32::from(event.position.x);
             track_drag_entity.update(cx, |root, cx| {
-                if let Some(left) = root.lyrics_debug_track_left {
+                if let Some(left) = root.lyrics.debug_track_left {
                     let r = ((x - left) / TRACK_W).clamp(0.0, 1.0);
                     let raw = MIN_MS as f32 + r * (MAX_MS - MIN_MS) as f32;
-                    root.lyrics_debug_offset_ms = ((raw / 5.0).round() as i64) * 5;
+                    root.lyrics.debug_offset_ms = ((raw / 5.0).round() as i64) * 5;
                     cx.notify();
                 }
             });
@@ -1068,7 +630,7 @@ fn lyrics_debug_offset_bar(offset_ms: i64, cx: &mut Context<Root>) -> AnyElement
                 move |bounds, _window, cx| {
                     let left = f32::from(bounds.origin.x);
                     canvas_entity.update(cx, |root, _cx| {
-                        root.lyrics_debug_track_left = Some(left);
+                        root.lyrics.debug_track_left = Some(left);
                     });
                 },
                 |_bounds, _, _window, _cx| {},
@@ -1141,7 +703,7 @@ fn lyrics_debug_offset_bar(offset_ms: i64, cx: &mut Context<Root>) -> AnyElement
                         .hover(|s| s.bg(theme::surface_hover()))
                         .on_click(move |_: &gpui::ClickEvent, _window, cx: &mut App| {
                             reset_entity.update(cx, |root, cx| {
-                                root.lyrics_debug_offset_ms = 0;
+                                root.lyrics.debug_offset_ms = 0;
                                 cx.notify();
                             });
                         })
@@ -1411,210 +973,10 @@ fn lyric_perspective(center: f32, half_height: f32) -> (f32, f32, f32) {
     )
 }
 
-/// 一行歌词的平衡式断句：先测量每个 token，再在合法单词边界上做动态规划。
-///
-/// 两端都慢的平衡不是目标而是手段：两行宽度尽量接近，同时在逗号/连词等
-/// 自然停顿处断句；只有实在放不下才增加行数。
-fn wrap_tokens(
-    tokens: &[LyricToken],
-    max_width: f32,
-    measure: &dyn Fn(&str) -> f32,
-) -> Vec<Range<usize>> {
-    let count = tokens.len();
-    if count == 0 {
-        return std::iter::once(0..0).collect();
-    }
-    let widths: Vec<f32> = tokens
-        .iter()
-        .map(|token| measure(token.text.as_str()))
-        .collect();
-    let total: f32 = widths.iter().sum();
-    if total <= max_width {
-        return std::iter::once(0..count).collect();
-    }
-
-    // 贪心得到最少行数；行数定了再平衡每一行的宽度，避免把一句拆成很多碎行。
-    let mut line_count = 1usize;
-    let mut line_width = 0.0;
-    for width in &widths {
-        if line_width > 0.0 && line_width + width > max_width {
-            line_count += 1;
-            line_width = 0.0;
-        }
-        line_width += width;
-    }
-
-    let mut prefix = vec![0.0f32; count + 1];
-    for (index, width) in widths.iter().enumerate() {
-        prefix[index + 1] = prefix[index] + width;
-    }
-    let target = total / line_count as f32;
-    let mut cost = vec![vec![f32::INFINITY; count + 1]; line_count + 1];
-    let mut previous = vec![vec![usize::MAX; count + 1]; line_count + 1];
-    cost[0][0] = 0.0;
-    for line in 1..=line_count {
-        for end in line..=count {
-            for start in (line - 1)..end {
-                if !cost[line - 1][start].is_finite() {
-                    continue;
-                }
-                let width = prefix[end] - prefix[start];
-                let overflow = (width - max_width).max(0.0);
-                // 平衡项占主导；溢出只作为兜底，正常断句不会触发。
-                let mut score = ((width - target) / max_width).powi(2) * 6.0;
-                score += overflow * 1000.0;
-                if start > 0 {
-                    score += break_penalty(tokens, start);
-                }
-                if line == line_count && end == count && count > 1 {
-                    let ratio = width / target.max(1.0);
-                    if ratio < 0.55 {
-                        score += (0.55 - ratio) * 10.0;
-                    }
-                }
-                let next = cost[line - 1][start] + score;
-                if next < cost[line][end] {
-                    cost[line][end] = next;
-                    previous[line][end] = start;
-                }
-            }
-        }
-    }
-
-    if !cost[line_count][count].is_finite() {
-        return greedy_ranges(&widths, max_width);
-    }
-
-    let mut ranges = Vec::with_capacity(line_count);
-    let mut end = count;
-    for line in (1..=line_count).rev() {
-        let start = previous[line][end];
-        if start == usize::MAX {
-            return greedy_ranges(&widths, max_width);
-        }
-        ranges.push(start..end);
-        end = start;
-    }
-    ranges.reverse();
-    ranges
-}
-
-/// 单个 token 比整行还宽（长 URL、没有空格的超长单词）时，按 Unicode 字符拆开。
-fn split_overlong(
-    tokens: Vec<LyricToken>,
-    max_width: f32,
-    measure: impl Fn(&str) -> f32,
-) -> Vec<LyricToken> {
-    let mut out = Vec::with_capacity(tokens.len());
-    for token in tokens {
-        if measure(token.text.as_str()) <= max_width {
-            out.push(token);
-            continue;
-        }
-        for ch in token.text.chars() {
-            out.push(LyricToken {
-                text: ch.to_string(),
-                weight: 1.0,
-            });
-        }
-    }
-    out
-}
-
-fn greedy_ranges(widths: &[f32], max_width: f32) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    let mut width = 0.0;
-    for (index, token_width) in widths.iter().enumerate() {
-        if width > 0.0 && width + token_width > max_width {
-            ranges.push(start..index);
-            start = index;
-            width = 0.0;
-        }
-        width += token_width;
-    }
-    ranges.push(start..widths.len());
-    ranges
-}
-
-/// 断句位置的语感代价：逗号后最好断，冠词/介词后最差。
-fn break_penalty(tokens: &[LyricToken], next: usize) -> f32 {
-    let previous = tokens[next - 1].text.trim_end();
-    let following = tokens[next].text.trim_start();
-    let mut penalty = 0.15;
-    if previous.ends_with(|ch: char| {
-        matches!(
-            ch,
-            ',' | ';' | ':' | '!' | '?' | '，' | '；' | '：' | '！' | '？' | '—' | '–'
-        )
-    }) {
-        // 标点后的停顿最自然，给一点负代价主动吸引断点。
-        penalty = -0.3;
-    }
-    if following.starts_with(|ch: char| {
-        matches!(
-            ch,
-            ',' | '.'
-                | ';'
-                | ':'
-                | '!'
-                | '?'
-                | ')'
-                | ']'
-                | '}'
-                | '，'
-                | '。'
-                | '；'
-                | '：'
-                | '！'
-                | '？'
-                | '、'
-        )
-    }) {
-        penalty += 4.0;
-    }
-    let word = previous
-        .trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '\'' && ch != '’')
-        .to_lowercase();
-    if matches!(
-        word.as_str(),
-        "the"
-            | "a"
-            | "an"
-            | "of"
-            | "in"
-            | "on"
-            | "at"
-            | "to"
-            | "with"
-            | "and"
-            | "but"
-            | "or"
-            | "for"
-            | "from"
-            | "by"
-            | "as"
-            | "my"
-            | "your"
-            | "his"
-            | "her"
-            | "their"
-            | "our"
-            | "that"
-            | "when"
-            | "while"
-            | "if"
-            | "until"
-            | "because"
-    ) {
-        penalty += 1.2;
-    }
-    penalty
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::lyric_tokens;
 
     #[test]
     fn word_highlights_match_original_smoothstep_per_token() {
@@ -1645,48 +1007,6 @@ mod tests {
         let below = lyric_perspective(400.0, 400.0);
         assert!(above.0 < 0.75 && above.1 > 30.0);
         assert_eq!(above, (below.0, below.1, -below.2));
-    }
-
-    /// 测试用等宽测量：每个字符 10px。
-    fn mono(text: &str) -> f32 {
-        text.chars().count() as f32 * 10.0
-    }
-
-    #[test]
-    fn wrap_balances_two_lines_at_word_boundaries() {
-        let tokens = lyric_tokens("I kept the windows open until the morning came");
-        let ranges = wrap_tokens(&tokens, 240.0, &mono);
-        assert_eq!(ranges.len(), 2, "两行足够时不要拆成三行");
-        for range in &ranges {
-            let width: f32 = tokens[range.clone()].iter().map(|t| mono(&t.text)).sum();
-            assert!(width <= 240.0, "断行后不能溢出");
-        }
-        let first: String = tokens[ranges[0].clone()]
-            .iter()
-            .map(|token| token.text.as_str())
-            .collect();
-        let second: String = tokens[ranges[1].clone()]
-            .iter()
-            .map(|token| token.text.as_str())
-            .collect();
-        assert!(first.contains("windows"));
-        assert!(second.trim_end().ends_with("came"));
-        // 两行不能一边倒：短行至少占长行的一半。
-        let first_w: f32 = tokens[ranges[0].clone()]
-            .iter()
-            .map(|t| mono(&t.text))
-            .sum();
-        let second_w: f32 = tokens[ranges[1].clone()]
-            .iter()
-            .map(|t| mono(&t.text))
-            .sum();
-        assert!(first_w.min(second_w) / first_w.max(second_w) > 0.5);
-    }
-
-    #[test]
-    fn short_line_stays_single() {
-        let tokens = lyric_tokens("Hold on");
-        assert_eq!(wrap_tokens(&tokens, 240.0, &mono), vec![0..tokens.len()]);
     }
 
     #[test]

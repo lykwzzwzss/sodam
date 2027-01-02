@@ -830,7 +830,7 @@ fn read_snapshot(root: &Root) -> Snapshot {
 
     let raw_ms = (pos_secs * 1000.0).round() as u64;
     #[cfg(debug_assertions)]
-    let position_ms = apply_lyrics_offset(raw_ms, root.lyrics_debug_offset_ms);
+    let position_ms = apply_lyrics_offset(raw_ms, root.lyrics.debug_offset_ms);
     #[cfg(not(debug_assertions))]
     let position_ms = raw_ms.saturating_sub(WORD_AUDIO_LATENCY_MS);
 
@@ -850,7 +850,7 @@ fn read_snapshot(root: &Root) -> Snapshot {
         };
         (title, fallback, false, None, 1.0)
     } else {
-        let active = root.lyrics.as_ref().and_then(|lyrics| {
+        let active = root.lyrics.data.as_ref().and_then(|lyrics| {
             let index = lyrics.active_index(position_ms)?;
             let lyric_line = lyrics.lines.get(index)?;
             let text = lyric_line.text.trim();

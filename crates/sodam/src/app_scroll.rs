@@ -61,7 +61,7 @@ pub(crate) fn scroll_area(
 impl Root {
     /// 队列侧板盖住的那块区域：侧板打开时，下面的主列表不能跟着滚。
     fn queue_covers_point(&self, window: &Window, position: gpui::Point<gpui::Pixels>) -> bool {
-        if !(self.queue_open || self.queue_closing) {
+        if !(self.playback.queue_open || self.playback.queue_closing) {
             return false;
         }
         let viewport = window.viewport_size();
@@ -89,9 +89,9 @@ impl Root {
         cx.stop_propagation();
         // 用户自己翻歌词时暂停自动跟随，过几秒再回到当前行。
         if key == "lyrics-scroll" {
-            self.lyrics_hold_until = Some(Instant::now() + std::time::Duration::from_secs(3));
-            self.lyrics_scroll_line = None;
-            self.lyrics_scroll_stagger = None;
+            self.lyrics.hold_until = Some(Instant::now() + std::time::Duration::from_secs(3));
+            self.lyrics.scroll_line = None;
+            self.lyrics.scroll_stagger = None;
         }
         let line_height = window.line_height();
         let delta = f32::from(event.delta.pixel_delta(line_height).y);
@@ -100,14 +100,18 @@ impl Root {
         }
         let applied = smooth_scroll::read(&handle);
         let max = smooth_scroll::max_of(&handle);
-        let slot = self.scroll_anims.entry(key).or_insert_with(|| ScrollSlot {
-            anim: Default::default(),
-            handle: handle.clone(),
-        });
+        let slot = self
+            .motion
+            .scroll_anims
+            .entry(key)
+            .or_insert_with(|| ScrollSlot {
+                anim: Default::default(),
+                handle: handle.clone(),
+            });
         slot.anim.wheel(applied, delta, max);
         smooth_scroll::apply(&slot.handle, slot.anim.current());
         if key == "settings-scroll" {
-            self.settings_scroll_lock_until = None;
+            self.shell.settings_scroll_lock_until = None;
             self.sync_settings_section();
         }
         cx.notify();
@@ -120,46 +124,50 @@ impl Root {
     /// `行累计高度 + 英文块中心`。和滚轮共用同一套弹簧，换行时连续滑动。
     pub(crate) fn tick_lyrics_center(&mut self, window: &mut Window) {
         if !self.player_view_open {
-            self.lyrics_scroll_line = None;
+            self.lyrics.scroll_line = None;
             return;
         }
-        let Some(index) = self.lyrics_active else {
+        let Some(index) = self.lyrics.active else {
             return;
         };
         // 用户刚用滚轮翻过歌词：先别抢回去，过几秒再重新跟随。
         if self
-            .lyrics_hold_until
+            .lyrics
+            .hold_until
             .is_some_and(|until| Instant::now() < until)
         {
             return;
         }
-        let handle = self.lyrics_scroll.clone();
+        let handle = self.lyrics.scroll.clone();
         let max = smooth_scroll::max_of(&handle);
         if max <= 0.0 && index > 0 {
             // 列表还没完成第一次 prepaint，等拿到真实高度再锚。
             return;
         }
         let target = self
-            .lyrics_layout
+            .lyrics
+            .layout
             .as_ref()
             .and_then(|layout| layout.anchor_offset(index))
             // 排版缓存还没建好（首帧）：按旧固定行高估一个中心。
             .unwrap_or(index as f32 * LYRIC_ROW_H + LYRIC_ROW_H * 0.5)
             .min(max);
         let running = self
+            .motion
             .scroll_anims
             .get("lyrics-scroll")
             .is_some_and(|slot| slot.anim.is_running());
-        let line_changed = self.lyrics_scroll_line != Some(index);
+        let line_changed = self.lyrics.scroll_line != Some(index);
         let start = smooth_scroll::read(&handle);
         let needs_nudge = (start - target).abs() > 0.9;
         if !line_changed && (running || !needs_nudge) {
             return;
         }
-        self.lyrics_scroll_line = Some(index);
+        self.lyrics.scroll_line = Some(index);
         let now = Instant::now();
         let delta = target - start;
         let slot = self
+            .motion
             .scroll_anims
             .entry("lyrics-scroll")
             .or_insert_with(|| ScrollSlot {
@@ -170,13 +178,15 @@ impl Root {
         smooth_scroll::apply(&slot.handle, slot.anim.current());
 
         let adjacent = self
-            .lyrics_prev_active
+            .lyrics
+            .prev_active
             .is_some_and(|prev| (1..=4).contains(&index.abs_diff(prev)));
         // 只检查上一段实际跨度，避免下一句的紧凑连唱误伤当前行的正常交错滚动。
-        let normal_interval = self.lyrics.as_ref().is_some_and(|lyrics| {
+        let normal_interval = self.lyrics.data.as_ref().is_some_and(|lyrics| {
             let at = lyrics.lines.get(index).and_then(|line| line.at_ms);
             let previous = self
-                .lyrics_prev_active
+                .lyrics
+                .prev_active
                 .and_then(|prev| lyrics.lines.get(prev))
                 .and_then(|line| line.at_ms);
             match (previous, at) {
@@ -184,17 +194,19 @@ impl Root {
                 _ => true,
             }
         });
-        self.lyrics_scroll_stagger = (line_changed
+        self.lyrics.scroll_stagger = (line_changed
             && needs_nudge
             && delta.abs() >= 4.0
             && self.settings.lyrics_staggered_scroll
             && adjacent
             && normal_interval
             && self
-                .lyrics_switch_at
+                .lyrics
+                .switch_at
                 .is_some_and(|at| now.duration_since(at) < Duration::from_millis(260))
             && !self
-                .lyrics_last_seek
+                .lyrics
+                .last_seek
                 .is_some_and(|at| now.duration_since(at) < Duration::from_millis(400)))
         .then_some((now, delta));
 
@@ -208,10 +220,10 @@ impl Root {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_active_section = section_index;
+        self.shell.settings_active_section = section_index;
         // 软弹簧长距离跳转约需 0.9–1.1s 收敛，锁定时长需覆盖整段滑行避免中途误切高亮。
-        self.settings_scroll_lock_until = Some(Instant::now() + Duration::from_millis(1200));
-        let handle = self.settings_scroll.clone();
+        self.shell.settings_scroll_lock_until = Some(Instant::now() + Duration::from_millis(1200));
+        let handle = self.shell.settings_scroll.clone();
         let max = smooth_scroll::max_of(&handle);
         if max > 0.0 {
             if let (Some(first), Some(target_bounds)) = (
@@ -221,6 +233,7 @@ impl Root {
                 let target =
                     (f32::from(target_bounds.origin.y) - f32::from(first.origin.y)).clamp(0.0, max);
                 let slot = self
+                    .motion
                     .scroll_anims
                     .entry("settings-scroll")
                     .or_insert_with(|| ScrollSlot {
@@ -241,19 +254,20 @@ impl Root {
             return;
         }
         if self
+            .shell
             .settings_scroll_lock_until
             .is_some_and(|until| Instant::now() < until)
         {
             return;
         }
-        let handle = &self.settings_scroll;
+        let handle = &self.shell.settings_scroll;
         let max = smooth_scroll::max_of(handle);
         if max <= 0.0 {
             return;
         }
         let scrolled = smooth_scroll::read(handle);
         if scrolled >= max - 4.0 {
-            self.settings_active_section = 4;
+            self.shell.settings_active_section = 4;
             return;
         }
         let viewport_top = f32::from(handle.bounds().origin.y);
@@ -268,17 +282,17 @@ impl Root {
                 active = idx;
             }
         }
-        self.settings_active_section = active;
+        self.shell.settings_active_section = active;
     }
 
     /// 外部跳转后让动画状态跟上（切歌单、滚到某首等）。
     pub(crate) fn sync_scroll_anims(&mut self) {
-        for slot in self.scroll_anims.values_mut() {
+        for slot in self.motion.scroll_anims.values_mut() {
             let applied = smooth_scroll::read(&slot.handle);
             let max = smooth_scroll::max_of(&slot.handle);
             slot.anim.resync(applied, max);
         }
-        self.lyrics_scroll_line = None;
+        self.lyrics.scroll_line = None;
     }
 
     /// 和窗口渲染共用同一个帧循环，避免重建窗口后遗留滚动回调状态。
@@ -286,7 +300,7 @@ impl Root {
         let now = Instant::now();
         let mut running = false;
         let mut settings_moved = false;
-        for (key, slot) in self.scroll_anims.iter_mut() {
+        for (key, slot) in self.motion.scroll_anims.iter_mut() {
             if let Some(scrolled) = slot.anim.step(now) {
                 if (scrolled - smooth_scroll::read(&slot.handle)).abs() > 0.001 {
                     smooth_scroll::apply(&slot.handle, scrolled);

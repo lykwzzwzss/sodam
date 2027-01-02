@@ -6,6 +6,7 @@ pub mod icons;
 pub mod message;
 pub mod motion;
 pub mod player_bar;
+pub mod queue_drawer;
 pub mod sidebar;
 pub mod smooth_scroll;
 pub mod spinner;

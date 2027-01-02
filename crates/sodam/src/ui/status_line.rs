@@ -121,16 +121,16 @@ impl Root {
     ///
     /// 到期后先标记退出、重绘一次播淡出，再等一个动画时长真正清空。
     pub(crate) fn schedule_status_clear(&mut self, cx: &mut Context<Self>) {
-        let Some((seq, remaining)) = self.status_line.claim_timer(Instant::now()) else {
+        let Some((seq, remaining)) = self.feedback.status_line.claim_timer(Instant::now()) else {
             return;
         };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(remaining).await;
             let exiting = this.update(cx, |root, cx| {
-                if root.status_line.expire(seq) {
+                if root.feedback.status_line.expire(seq) {
                     cx.notify();
                 }
-                root.status_line.exiting
+                root.feedback.status_line.exiting
             });
             if !exiting.unwrap_or(false) {
                 return;
@@ -139,7 +139,7 @@ impl Root {
                 .timer(motion::duration::STATUS_OUT)
                 .await;
             let _ = this.update(cx, |root, cx| {
-                if root.status_line.finish_exit(seq) {
+                if root.feedback.status_line.finish_exit(seq) {
                     cx.notify();
                 }
             });
@@ -176,11 +176,16 @@ fn card(text: String) -> AnyElement {
 /// 它不挂任何交互处理器（与 `ui::message` 的浮层同型），预期不会产生命中框，
 /// 压在页面上的这几秒不该挡住下面列表的点击——这一点要在真机验收时确认。
 pub(crate) fn render(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyElement> {
-    let text = root.status_line.visible(Instant::now())?.to_string();
+    let text = root
+        .feedback
+        .status_line
+        .visible(Instant::now())?
+        .to_string();
     root.schedule_status_clear(cx);
-    let seq = root.status_line.seq;
-    let exiting = root.status_line.exiting;
+    let seq = root.feedback.status_line.seq;
+    let exiting = root.feedback.status_line.exiting;
     let previous = root
+        .feedback
         .status_line
         .previous
         .clone()

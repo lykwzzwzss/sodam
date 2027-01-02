@@ -24,12 +24,13 @@ enum CoverUpdate {
 impl Root {
     /// 整页色板的来源：优先正在播放的封面；没在播放（或这首歌没有封面）时用当前歌单封面。
     pub(crate) fn backdrop_art(&self) -> Option<&ArtworkView> {
-        self.artwork.as_ref().or(self.playlist_art.as_ref())
+        self.art.current.as_ref().or(self.art.playlist.as_ref())
     }
 
     /// 列表行/侧栏用的 96px 缩略图。
     pub(crate) fn cover_thumb_for(&self, path: &Path) -> Option<PathBuf> {
-        self.cover_thumbs
+        self.art
+            .thumbs
             .get(&path.to_string_lossy().to_string())
             .cloned()
             .flatten()
@@ -40,10 +41,11 @@ impl Root {
     /// 播放页大封面用它；切歌时继续显示上一首，直到新封面准备好，
     /// 避免 96px 缩略图放大到 360px 先糊一下。
     pub(crate) fn now_playing_cover(&self) -> Option<PathBuf> {
-        if let Some(art) = &self.artwork {
+        if let Some(art) = &self.art.current {
             return Some(art.cover_path.clone());
         }
         let track = self
+            .playback
             .pending_track
             .as_ref()
             .or_else(|| self.queue.current())?;
@@ -56,11 +58,16 @@ impl Root {
     /// 全尺寸封面要读标签、解码，慢的时候要等好几秒；
     /// 68px 的显示尺寸用 96px 缩略图完全够清晰，没必要等大图。
     pub(crate) fn player_bar_cover(&self) -> Option<PathBuf> {
-        if let Some(track) = self.pending_track.as_ref().or_else(|| self.queue.current()) {
+        if let Some(track) = self
+            .playback
+            .pending_track
+            .as_ref()
+            .or_else(|| self.queue.current())
+        {
             if let Some(path) = track.id.strip_prefix(sodam_core::local::LOCAL_ID_PREFIX) {
                 // 区分「预热过且没有封面」和「还没预热」：前者立即显示占位，
                 // 不能继续挂着上一首的封面。
-                match self.cover_thumbs.get(path) {
+                match self.art.thumbs.get(path) {
                     Some(Some(thumb)) => return Some(thumb.clone()),
                     Some(None) => return None,
                     None => {}
@@ -93,7 +100,8 @@ impl Root {
         index: usize,
         playlist: &LocalPlaylist,
     ) -> Option<PathBuf> {
-        self.hero_thumbs
+        self.art
+            .hero_thumbs
             .get(&index)
             .cloned()
             .or_else(|| self.playlist_cover(playlist))
@@ -105,8 +113,8 @@ impl Root {
         index: usize,
         playlist: &LocalPlaylist,
     ) -> Option<String> {
-        if self.hero_thumbs.contains_key(&index) {
-            return self.hero_sources.get(&index).cloned();
+        if self.art.hero_thumbs.contains_key(&index) {
+            return self.art.hero_sources.get(&index).cloned();
         }
         self.playlist_cover_source(playlist)
     }
@@ -118,14 +126,14 @@ impl Root {
     /// 颜色和全尺寸封面不必等同一份任务。
     pub(crate) fn preview_track_palette(&mut self, path: &Path, cx: &mut Context<Self>) {
         let key = path.to_string_lossy().to_string();
-        let Some(palette) = self.cover_palettes.get(&key) else {
+        let Some(palette) = self.art.palettes.get(&key) else {
             // 这首歌还没预热到：不要凭空切到中性色，等全尺寸封面回来。
             return;
         };
         let target = match palette {
             Some(palette) => Some(*palette),
             // 已知没有封面：退回当前歌单封面，和整页色板的兜底一致。
-            None => self.playlist_art.as_ref().map(|art| art.palette),
+            None => self.art.playlist.as_ref().map(|art| art.palette),
         };
         self.animate_palette_to(target, cx);
     }
@@ -133,10 +141,10 @@ impl Root {
     /// 切歌单时先用歌单里第一首已预热曲目的色板过渡（没有单曲在播时才生效）。
     pub(crate) fn preview_playlist_palette(&mut self, index: usize, cx: &mut Context<Self>) {
         // 正在播某首歌时，背景色属于这首歌，不跟着歌单列表跳。
-        if self.artwork.is_some() || self.artwork_pending {
+        if self.art.current.is_some() || self.art.pending {
             return;
         }
-        let Some(library) = self.local_library.as_ref() else {
+        let Some(library) = self.local.library.as_ref() else {
             return;
         };
         let Some(playlist) = library.playlists.get(index) else {
@@ -147,7 +155,7 @@ impl Root {
         let Some(source) = self.playlist_cover_source(playlist) else {
             return;
         };
-        let palette = self.cover_palettes.get(&source).copied().flatten();
+        let palette = self.art.palettes.get(&source).copied().flatten();
         if let Some(palette) = palette {
             self.animate_palette_to(Some(palette), cx);
         }
@@ -156,11 +164,12 @@ impl Root {
     /// 当前歌单首屏的缩略图优先补齐；只在切歌单/扫描完成时调用，
     /// 不放在每帧渲染里（否则滚动时每帧都要拼 80 个路径）。
     pub(crate) fn request_selected_playlist_thumbs(&mut self, cx: &mut Context<Self>) {
-        let Some(library) = self.local_library.clone() else {
+        let Some(library) = self.local.library.clone() else {
             return;
         };
         let index = self
-            .local_selected
+            .local
+            .selected
             .min(library.playlists.len().saturating_sub(1));
         let Some(playlist) = library.playlists.get(index) else {
             return;
@@ -181,11 +190,11 @@ impl Root {
     /// 全库预热按库顺序跑，可能还没轮到用户正在看的那几首；这里插一个小批次，
     /// 每个列表只请求一次，结果照样回填 `cover_thumbs`。
     pub(crate) fn request_cover_thumbs(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let seq = self.cover_prewarm_seq;
+        let seq = self.art.prewarm_seq;
         let mut missing = Vec::new();
         for path in paths {
             let key = path.to_string_lossy().to_string();
-            if self.cover_thumbs.contains_key(&key) || !self.cover_requests.insert(key.clone()) {
+            if self.art.thumbs.contains_key(&key) || !self.art.requests.insert(key.clone()) {
                 continue;
             }
             missing.push((key, path));
@@ -221,12 +230,12 @@ impl Root {
             }
             let keep_running = this
                 .update(cx, |root, cx| {
-                    if root.cover_prewarm_seq != seq {
+                    if root.art.prewarm_seq != seq {
                         return false;
                     }
                     let changed = !updates.is_empty();
                     for (key, prepared) in updates {
-                        root.cover_requests.remove(&key);
+                        root.art.requests.remove(&key);
                         let (thumb, palette, cover) = match prepared {
                             Some(prepared) => (
                                 Some(prepared.path),
@@ -235,14 +244,14 @@ impl Root {
                             ),
                             None => (None, None, None),
                         };
-                        std::sync::Arc::make_mut(&mut root.cover_thumbs).insert(key.clone(), thumb);
-                        root.cover_palettes.insert(key.clone(), palette);
+                        std::sync::Arc::make_mut(&mut root.art.thumbs).insert(key.clone(), thumb);
+                        root.art.palettes.insert(key.clone(), palette);
                         match cover {
                             Some(path) => {
-                                root.cover_files.insert(key, path);
+                                root.art.files.insert(key, path);
                             }
                             None => {
-                                root.cover_files.remove(&key);
+                                root.art.files.remove(&key);
                             }
                         }
                     }
@@ -295,14 +304,14 @@ impl Root {
             })
             .filter(|(_, candidates): &(usize, Vec<PathBuf>)| !candidates.is_empty())
             .collect();
-        let seq = self.cover_prewarm_seq.wrapping_add(1);
-        self.cover_prewarm_seq = seq;
-        self.cover_thumbs = Arc::new(HashMap::new());
-        self.cover_palettes.clear();
-        self.cover_files.clear();
-        self.cover_requests.clear();
-        self.hero_thumbs.clear();
-        self.hero_sources.clear();
+        let seq = self.art.prewarm_seq.wrapping_add(1);
+        self.art.prewarm_seq = seq;
+        self.art.thumbs = Arc::new(HashMap::new());
+        self.art.palettes.clear();
+        self.art.files.clear();
+        self.art.requests.clear();
+        self.art.hero_thumbs.clear();
+        self.art.hero_sources.clear();
         if paths.is_empty() {
             return;
         }
@@ -352,7 +361,7 @@ impl Root {
             }
             let keep_running = this
                 .update(cx, |root, cx| {
-                    if root.cover_prewarm_seq != seq {
+                    if root.art.prewarm_seq != seq {
                         return false;
                     }
                     let changed = !updates.is_empty();
@@ -367,21 +376,21 @@ impl Root {
                                     ),
                                     None => (None, None, None),
                                 };
-                                std::sync::Arc::make_mut(&mut root.cover_thumbs)
+                                std::sync::Arc::make_mut(&mut root.art.thumbs)
                                     .insert(key.clone(), path);
-                                root.cover_palettes.insert(key.clone(), palette);
+                                root.art.palettes.insert(key.clone(), palette);
                                 match cover {
                                     Some(path) => {
-                                        root.cover_files.insert(key, path);
+                                        root.art.files.insert(key, path);
                                     }
                                     None => {
-                                        root.cover_files.remove(&key);
+                                        root.art.files.remove(&key);
                                     }
                                 }
                             }
                             CoverUpdate::Hero(index, source, path) => {
-                                root.hero_thumbs.insert(index, path);
-                                root.hero_sources.insert(index, source);
+                                root.art.hero_thumbs.insert(index, path);
+                                root.art.hero_sources.insert(index, source);
                             }
                         }
                     }
@@ -405,30 +414,31 @@ impl Root {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let seq = self.artwork_seq.wrapping_add(1);
-        self.artwork_seq = seq;
+        let seq = self.art.seq.wrapping_add(1);
+        self.art.seq = seq;
         if self
-            .artwork
+            .art
+            .current
             .as_ref()
             .is_some_and(|art| art.track_id == track.id)
         {
-            self.artwork_pending = false;
+            self.art.pending = false;
             self.apply_artwork_palette(cx);
             return;
         }
-        self.artwork_pending = true;
+        self.art.pending = true;
         let track_id = track.id.clone();
         // 预热产物：原图缓存文件 + 色板。有它就不再为这一首重新解析标签。
         let key = path.to_string_lossy().to_string();
-        let cached_cover = self.cover_files.get(&key).cloned();
-        let cached_palette = self.cover_palettes.get(&key).copied().flatten();
+        let cached_cover = self.art.files.get(&key).cloned();
+        let cached_palette = self.art.palettes.get(&key).copied().flatten();
         let prepared = cx.background_spawn(async move {
             crate::artwork::prepare(&track_id, &path, cached_cover.as_deref(), cached_palette)
         });
         cx.spawn(async move |this, cx| {
             let art = prepared.await;
             let _ = this.update(cx, |root, cx| {
-                if root.artwork_seq != seq {
+                if root.art.seq != seq {
                     return;
                 }
                 root.set_current_artwork(art, cx);
@@ -438,15 +448,15 @@ impl Root {
     }
 
     fn set_current_artwork(&mut self, art: Option<ArtworkView>, cx: &mut Context<Self>) {
-        self.artwork_pending = false;
-        self.artwork = art;
+        self.art.pending = false;
+        self.art.current = art;
         self.apply_artwork_palette(cx);
         cx.notify();
     }
 
     /// 为选中的歌单准备封面：取歌单里前几首有封面的歌（很多下载文件没写封面）。
     pub(crate) fn request_playlist_artwork(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(library) = self.local_library.clone() else {
+        let Some(library) = self.local.library.clone() else {
             return;
         };
         let Some(playlist) = library.playlists.get(index) else {
@@ -465,13 +475,13 @@ impl Root {
                 let key = track.path.to_string_lossy().to_string();
                 (
                     track.path.clone(),
-                    self.cover_files.get(&key).cloned(),
-                    self.cover_palettes.get(&key).copied().flatten(),
+                    self.art.files.get(&key).cloned(),
+                    self.art.palettes.get(&key).copied().flatten(),
                 )
             })
             .collect();
-        let seq = self.playlist_art_seq.wrapping_add(1);
-        self.playlist_art_seq = seq;
+        let seq = self.art.playlist_seq.wrapping_add(1);
+        self.art.playlist_seq = seq;
         if candidates.is_empty() {
             self.set_playlist_artwork(None, cx);
             return;
@@ -489,7 +499,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let art = prepared.await;
             let _ = this.update(cx, |root, cx| {
-                if root.playlist_art_seq != seq || root.local_selected != index {
+                if root.art.playlist_seq != seq || root.local.selected != index {
                     return;
                 }
                 root.set_playlist_artwork(art, cx);
@@ -499,8 +509,8 @@ impl Root {
     }
 
     fn set_playlist_artwork(&mut self, art: Option<ArtworkView>, cx: &mut Context<Self>) {
-        self.playlist_art = art;
-        if self.artwork.is_none() && !self.artwork_pending {
+        self.art.playlist = art;
+        if self.art.current.is_none() && !self.art.pending {
             self.apply_artwork_palette(cx);
         }
         cx.notify();
@@ -514,11 +524,12 @@ impl Root {
 
     /// 扫描完成后默认选中「全部歌单」，顺手准备它的封面。
     pub(crate) fn refresh_selected_playlist_art(&mut self, cx: &mut Context<Self>) {
-        let Some(library) = self.local_library.clone() else {
+        let Some(library) = self.local.library.clone() else {
             return;
         };
         let index = self
-            .local_selected
+            .local
+            .selected
             .min(library.playlists.len().saturating_sub(1));
         self.request_playlist_artwork(index, cx);
     }

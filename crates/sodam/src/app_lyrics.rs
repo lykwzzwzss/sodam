@@ -21,35 +21,38 @@ impl Root {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let seq = self.lyrics_seq.wrapping_add(1);
-        self.lyrics_seq = seq;
-        self.lyrics = None;
-        self.lyrics_layout = None;
-        self.lyrics_for = Some(track.id.clone());
-        self.lyrics_active = None;
-        self.lyrics_prev_active = None;
-        self.lyrics_switch_at = None;
-        self.lyrics_scroll_line = None;
-        self.lyrics_scroll_stagger = None;
-        self.lyrics_hold_until = None;
+        let seq = self.lyrics.seq.wrapping_add(1);
+        self.lyrics.seq = seq;
+        self.lyrics.data = None;
+        self.lyrics.layout = None;
+        self.lyrics.for_track = Some(track.id.clone());
+        self.lyrics.active = None;
+        self.lyrics.prev_active = None;
+        self.lyrics.switch_at = None;
+        self.lyrics.scroll_line = None;
+        self.lyrics.scroll_stagger = None;
+        self.lyrics.hold_until = None;
         // 切新歌时立即回到歌词顶部并取消旧歌残留的平滑滚动动画。
-        self.lyrics_scroll
+        self.lyrics
+            .scroll
             .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
-        self.scroll_anims.remove("lyrics-scroll");
+        self.motion.scroll_anims.remove("lyrics-scroll");
         let track_id = track.id.clone();
         let loaded = cx.background_spawn(async move { sodam_core::lyrics::load(&path) });
         cx.spawn(async move |this, cx| {
             let lyrics = loaded.await;
             let _ = this.update(cx, |root, cx| {
-                if root.lyrics_seq != seq || root.lyrics_for.as_deref() != Some(track_id.as_str()) {
+                if root.lyrics.seq != seq
+                    || root.lyrics.for_track.as_deref() != Some(track_id.as_str())
+                {
                     return;
                 }
-                root.lyrics = lyrics.map(Arc::new);
-                root.lyrics_layout = None;
-                root.lyrics_active = None;
-                root.lyrics_prev_active = None;
-                root.lyrics_switch_at = None;
-                root.lyrics_scroll_line = None;
+                root.lyrics.data = lyrics.map(Arc::new);
+                root.lyrics.layout = None;
+                root.lyrics.active = None;
+                root.lyrics.prev_active = None;
+                root.lyrics.switch_at = None;
+                root.lyrics.scroll_line = None;
                 root.sync_lyrics_position(cx);
                 cx.notify();
             });
@@ -60,28 +63,28 @@ impl Root {
     /// 按当前位置更新高亮行（不触发 `cx.notify()`），供 `render()` 调用。
     /// 返回是否发生了高亮行切换。
     pub(crate) fn update_lyrics_position(&mut self) -> bool {
-        let Some(lyrics) = self.lyrics.as_ref() else {
-            self.lyrics_active = None;
+        let Some(lyrics) = self.lyrics.data.as_ref() else {
+            self.lyrics.active = None;
             return false;
         };
         let raw_ms = (self.display_position_seconds().max(0.0) * 1000.0).round() as u64;
         #[cfg(debug_assertions)]
-        let position_ms = apply_lyrics_offset(raw_ms, self.lyrics_debug_offset_ms);
+        let position_ms = apply_lyrics_offset(raw_ms, self.lyrics.debug_offset_ms);
         #[cfg(not(debug_assertions))]
         let position_ms = raw_ms.saturating_sub(WORD_AUDIO_LATENCY_MS);
         let active = active_line_with_lead(lyrics, position_ms);
-        if active == self.lyrics_active {
+        if active == self.lyrics.active {
             return false;
         }
-        self.lyrics_prev_growth = self.lyrics_switch_at.map_or(1.0, |at| {
+        self.lyrics.prev_growth = self.lyrics.switch_at.map_or(1.0, |at| {
             motion::ease_in_out_cubic(motion::progress(at, motion::duration::LYRIC))
         });
-        self.lyrics_prev_active = self.lyrics_active;
-        self.lyrics_active = active;
-        self.lyrics_anim_seq = self.lyrics_anim_seq.wrapping_add(1);
-        self.lyrics_switch_at = Some(std::time::Instant::now());
+        self.lyrics.prev_active = self.lyrics.active;
+        self.lyrics.active = active;
+        self.lyrics.anim_seq = self.lyrics.anim_seq.wrapping_add(1);
+        self.lyrics.switch_at = Some(std::time::Instant::now());
         // 换行后重新锚定；用户手动翻歌词的暂停时间仍然有效。
-        self.lyrics_scroll_line = None;
+        self.lyrics.scroll_line = None;
         true
     }
 
@@ -101,16 +104,17 @@ impl Root {
         self.player_view_open = true;
         // 播放页是全屏内容，队列侧板让位。
         self.close_queue(cx);
-        self.lyrics_active = None;
-        self.lyrics_prev_active = None;
-        self.lyrics_switch_at = None;
-        self.lyrics_scroll_line = None;
-        self.lyrics_scroll_stagger = None;
-        self.lyrics_hold_until = None;
+        self.lyrics.active = None;
+        self.lyrics.prev_active = None;
+        self.lyrics.switch_at = None;
+        self.lyrics.scroll_line = None;
+        self.lyrics.scroll_stagger = None;
+        self.lyrics.hold_until = None;
         // 切新歌时立即回到歌词顶部并取消旧歌残留的平滑滚动动画。
-        self.lyrics_scroll
+        self.lyrics
+            .scroll
             .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
-        self.scroll_anims.remove("lyrics-scroll");
+        self.motion.scroll_anims.remove("lyrics-scroll");
         self.sync_lyrics_position(cx);
         cx.notify();
     }
@@ -121,7 +125,7 @@ impl Root {
             return;
         }
         self.player_view_open = false;
-        self.lyrics_scroll_line = None;
+        self.lyrics.scroll_line = None;
         cx.notify();
     }
 }

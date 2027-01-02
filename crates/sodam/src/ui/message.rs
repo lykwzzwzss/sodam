@@ -66,17 +66,18 @@ impl Root {
         key: Option<&str>,
     ) -> u64 {
         let id = upsert_message(
-            &mut self.messages,
-            &mut self.next_message_id,
+            &mut self.feedback.messages,
+            &mut self.feedback.next_message_id,
             kind,
             text.into(),
             duration,
             key,
         );
         // 内容已更新：允许重新排一个到期计时（旧计时器靠 revision 自动失效）。
-        self.message_timers.remove(&id);
-        self.message_timers.retain(|message_id| {
-            self.messages
+        self.feedback.message_timers.remove(&id);
+        self.feedback.message_timers.retain(|message_id| {
+            self.feedback
+                .messages
                 .iter()
                 .any(|message| message.id == *message_id)
         });
@@ -85,14 +86,19 @@ impl Root {
 
     /// 立即移除（内部使用；用户关闭走 [`Root::dismiss_message`]）。
     pub fn close_message(&mut self, id: u64) -> bool {
-        let before = self.messages.len();
-        self.messages.retain(|message| message.id != id);
-        self.messages.len() != before
+        let before = self.feedback.messages.len();
+        self.feedback.messages.retain(|message| message.id != id);
+        self.feedback.messages.len() != before
     }
 
     /// 开始关闭：先播 150ms 淡出，再真正移除。
     pub(crate) fn dismiss_message(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(message) = self.messages.iter_mut().find(|message| message.id == id) else {
+        let Some(message) = self
+            .feedback
+            .messages
+            .iter_mut()
+            .find(|message| message.id == id)
+        else {
             return;
         };
         if message.closing {
@@ -106,7 +112,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |root, cx| {
                 if root.close_message(id) {
-                    root.message_timers.remove(&id);
+                    root.feedback.message_timers.remove(&id);
                     cx.notify();
                 }
             });
@@ -121,7 +127,12 @@ impl Root {
         revision: u64,
         cx: &mut Context<Self>,
     ) {
-        let Some(message) = self.messages.iter().find(|message| message.id == id) else {
+        let Some(message) = self
+            .feedback
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+        else {
             return;
         };
         let Some(duration) = message.duration else {
@@ -131,6 +142,7 @@ impl Root {
             cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |root, cx| {
                 let current = root
+                    .feedback
                     .messages
                     .iter()
                     .any(|message| message.id == id && message.revision == revision);
@@ -188,23 +200,28 @@ fn upsert_message(
 
 /// 最高层浮层：多条消息按插入顺序堆叠，各自独立计时。
 pub(crate) fn render(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyElement> {
-    if root.messages.is_empty() {
+    if root.feedback.messages.is_empty() {
         return None;
     }
     let timers: Vec<(u64, u64)> = root
+        .feedback
         .messages
         .iter()
         .filter_map(|message| message.duration.map(|_| (message.id, message.revision)))
         .collect();
     for (id, revision) in timers {
-        if root.message_timers.insert(id) {
+        if root.feedback.message_timers.insert(id) {
             root.schedule_message_close(id, revision, cx);
         }
     }
-    root.message_timers
-        .retain(|id| root.messages.iter().any(|message| message.id == *id));
+    root.feedback.message_timers.retain(|id| {
+        root.feedback
+            .messages
+            .iter()
+            .any(|message| message.id == *id)
+    });
 
-    let messages = root.messages.clone();
+    let messages = root.feedback.messages.clone();
     Some(
         gpui::deferred(
             div()

@@ -36,7 +36,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
     let eq_preset = root.settings.eq_preset;
     let taskbar_player = root.settings.taskbar_player;
     let detailed_logs = root.settings.detailed_logs;
-    let active_section = root.settings_active_section;
+    let active_section = root.shell.settings_active_section;
 
     let toggle_key = root.settings.shortcut_toggle().to_string();
     let prev_key = root.settings.shortcut_previous().to_string();
@@ -253,9 +253,6 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         EqPreset::Off => root
             .tr("针对特定耳机优化频响曲线，支持导入 AutoEQ .txt 实时无爆音切换")
             .to_string(),
-        EqPreset::MoondropOldFashionedMild => root
-            .tr("水月雨 Old Fashioned 温和日常：适度补足低频与 4.5 kHz 细节（Preamp -6 dB）")
-            .to_string(),
         EqPreset::MoondropOldFashionedHarman => root
             .tr("水月雨 Old Fashioned Harman 校正：基于 oratory1990 实测 10 段 PEQ（Preamp -14.5 dB）")
             .to_string(),
@@ -285,15 +282,6 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
             cx,
             |root, cx| {
                 set_eq_preset(root, EqPreset::Off, cx);
-            },
-        ))
-        .child(choice_pill(
-            "eq-old-fashioned-mild",
-            root.tr("Old Fashioned · 温和"),
-            eq_preset == EqPreset::MoondropOldFashionedMild,
-            cx,
-            |root, cx| {
-                set_eq_preset(root, EqPreset::MoondropOldFashionedMild, cx);
             },
         ))
         .child(choice_pill(
@@ -357,7 +345,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                 set_output_device(root, None, cx);
             },
         ));
-    for (idx, device_name) in root.audio_output_devices.iter().enumerate() {
+    for (idx, device_name) in root.playback.output_devices.iter().enumerate() {
         let is_selected = selected_output.as_deref() == Some(device_name.as_str());
         let name_for_click = device_name.clone();
         output_controls = output_controls.child(choice_pill_owned(
@@ -392,7 +380,7 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
                     root.settings.loudness_equalization = enabled;
                     root.engine.set_loudness_equalization(enabled);
                     if enabled {
-                        if let Some(library) = root.local_library.as_ref() {
+                        if let Some(library) = root.local.library.as_ref() {
                             if let Some(all) = library.playlists.first() {
                                 let items = all
                                     .tracks
@@ -510,20 +498,24 @@ pub fn settings_view(root: &Root, cx: &mut Context<Root>) -> AnyElement {
         .child(title)
         .child(secondary_nav)
         .child(
-            crate::app_scroll::scroll_area("settings-scroll", cx, root.settings_scroll.clone())
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .gap(px(theme::space::LG))
-                .pr(px(theme::space::XS))
-                .pb(px(theme::space::XL))
-                .child(card_appearance)
-                .child(card_lyrics)
-                .child(card_playback)
-                .child(card_library_shortcuts)
-                .child(card_about),
+            crate::app_scroll::scroll_area(
+                "settings-scroll",
+                cx,
+                root.shell.settings_scroll.clone(),
+            )
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .gap(px(theme::space::LG))
+            .pr(px(theme::space::XS))
+            .pb(px(theme::space::XL))
+            .child(card_appearance)
+            .child(card_lyrics)
+            .child(card_playback)
+            .child(card_library_shortcuts)
+            .child(card_about),
         )
         .into_any_element()
 }
@@ -709,8 +701,8 @@ fn typography_slider(field: FontSlider, root: &Root, cx: &mut Context<Root>) -> 
                        _: &gpui::MouseUpEvent,
                        _: &mut gpui::Window,
                        cx: &mut Context<Root>| {
-        if root.settings_slider_drag == Some(id) {
-            root.settings_slider_drag = None;
+        if root.shell.settings_slider_drag == Some(id) {
+            root.shell.settings_slider_drag = None;
             save_settings(root, cx);
         }
     };
@@ -780,7 +772,7 @@ fn typography_slider(field: FontSlider, root: &Root, cx: &mut Context<Root>) -> 
                     MouseButton::Left,
                     cx.listener(move |root, event: &gpui::MouseDownEvent, _window, cx| {
                         if let Some(bounds) = bounds.get() {
-                            root.settings_slider_drag = Some(id);
+                            root.shell.settings_slider_drag = Some(id);
                             update(
                                 root,
                                 f32::from(bounds.left()),
@@ -793,7 +785,7 @@ fn typography_slider(field: FontSlider, root: &Root, cx: &mut Context<Root>) -> 
                 .on_drag(field, |_, _, _, cx| cx.new(|_| gpui::EmptyView))
                 .on_drag_move(cx.listener(
                     move |root, event: &DragMoveEvent<FontSlider>, _window, cx| {
-                        if *event.drag(cx) == field && root.settings_slider_drag == Some(id) {
+                        if *event.drag(cx) == field && root.shell.settings_slider_drag == Some(id) {
                             update(
                                 root,
                                 f32::from(event.bounds.left()),

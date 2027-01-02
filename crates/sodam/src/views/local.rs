@@ -11,11 +11,11 @@ use crate::ui::motion;
 /// 本地音乐页入口。
 pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement {
     let folder = root.settings.local_music_folder.trim().to_string();
-    let library = root.local_library.clone();
+    let library = root.local.library.clone();
     // 扫描很快完成时 local_loading_visible 一直是 false，不会闪一下加载圈。
-    let loading = root.local_loading_visible;
-    let error = root.local_error.clone();
-    let selected = root.local_selected;
+    let loading = root.local.loading_visible;
+    let error = root.local.error.clone();
+    let selected = root.local.selected;
 
     let mut column = div()
         .flex()
@@ -57,16 +57,16 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
     }
 
     // 搜索模式：顶栏输入即过滤整个本地库，不再显示歌单头图。
-    let query = root.search_field.text().trim().to_string();
-    if query.is_empty() && root.search_hover_query.is_some() {
-        root.search_hover_query = None;
-        root.search_hover.clear();
+    let query = root.shell.search_field.text().trim().to_string();
+    if query.is_empty() && root.motion.search_hover_query.is_some() {
+        root.motion.search_hover_query = None;
+        root.motion.search_hover.clear();
     }
     if !query.is_empty() {
         // 结果集变了，行号对应的歌也变了：旧的悬停行不能再保持高亮。
-        if root.search_hover_query.as_deref() != Some(query.as_str()) {
-            root.search_hover_query = Some(query.clone());
-            root.search_hover.clear();
+        if root.motion.search_hover_query.as_deref() != Some(query.as_str()) {
+            root.motion.search_hover_query = Some(query.clone());
+            root.motion.search_hover.clear();
         }
         let results = root.search_results();
         root.request_cover_thumbs(
@@ -79,12 +79,12 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
         );
         let row_count = results.len();
         let entity = cx.entity();
-        let scroll_handle = root.local_scroll.clone();
-        let covers = root.cover_thumbs.clone();
-        let hover_state = root.search_hover;
-        let np_current = root.now_playing_fade.current.clone();
-        let np_previous = root.now_playing_fade.previous.clone();
-        let np_t = root.now_playing_fade.progress();
+        let scroll_handle = root.local.scroll.clone();
+        let covers = root.art.thumbs.clone();
+        let hover_state = root.motion.search_hover;
+        let np_current = root.motion.now_playing_fade.current.clone();
+        let np_previous = root.motion.now_playing_fade.previous.clone();
+        let np_t = root.motion.now_playing_fade.progress();
         let header = div()
             .w_full()
             .flex()
@@ -152,10 +152,10 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                                 let next = if *hovered { Some(index) } else { None };
                                 hover_entity.update(cx, |root, cx| {
                                     let changed = match next {
-                                        Some(_) => root.search_hover.set(next),
+                                        Some(_) => root.motion.search_hover.set(next),
                                         None => {
-                                            root.search_hover.current == Some(index)
-                                                && root.search_hover.set(None)
+                                            root.motion.search_hover.current == Some(index)
+                                                && root.motion.search_hover.set(None)
                                         }
                                     };
                                     if changed {
@@ -314,10 +314,15 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
             let playlist_count = current.tracks.len();
             // 标题/歌数/头图共用同一次切换事务的起点与序号。
             let (old_name, old_count, text_seq) = {
-                let transition = root.playlist_transition.as_ref().filter(|transition| {
-                    transition.to_index == selected_index
-                        && transition.started_at.elapsed() < motion::duration::PLAYLIST_CONTENT * 2
-                });
+                let transition = root
+                    .motion
+                    .playlist_transition
+                    .as_ref()
+                    .filter(|transition| {
+                        transition.to_index == selected_index
+                            && transition.started_at.elapsed()
+                                < motion::duration::PLAYLIST_CONTENT * 2
+                    });
                 let old =
                     transition.and_then(|transition| library.playlists.get(transition.from_index));
                 (
@@ -337,13 +342,13 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
             // 只有歌单身份或封面源真的变了，才走完整的交叉淡化。
             let hero_source = root.playlist_hero_source(selected_index, current);
             let hero_upgrade = matches!(
-                &root.hero_shown,
+                &root.art.hero_shown,
                 Some((shown_index, shown_source))
                     if *shown_index == selected_index && *shown_source == hero_source
             );
             let hero_path = root.playlist_hero_cover(selected_index, current);
-            root.hero_cover_fade.update(hero_path);
-            root.hero_shown = Some((selected_index, hero_source));
+            root.motion.hero_cover_fade.update(hero_path);
+            root.art.hero_shown = Some((selected_index, hero_source));
             let hero_duration = if hero_upgrade {
                 motion::duration::COVER_UPGRADE
             } else {
@@ -387,7 +392,7 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                                 .child(root.tr("播放全部")),
                         ),
                 );
-                let shuffle_fade = root.hovers.get("local-shuffle");
+                let shuffle_fade = root.motion.hovers.get("local-shuffle");
                 actions = actions.child(
                     div()
                         .id("local-shuffle")
@@ -448,7 +453,7 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                 .shadow_lg();
             for layer in motion::cover_layers_scaled(
                 "local-hero",
-                &root.hero_cover_fade,
+                &root.motion.hero_cover_fade,
                 hero_duration,
                 theme::radius::ART,
                 hero_placeholder,
@@ -532,12 +537,12 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
             let row_count = current.tracks.len();
             let list_library = library.clone();
             let entity = cx.entity();
-            let scroll_handle = root.local_scroll.clone();
-            let hover_state = root.local_hover;
-            let np_current = root.now_playing_fade.current.clone();
-            let np_previous = root.now_playing_fade.previous.clone();
-            let np_t = root.now_playing_fade.progress();
-            let covers = root.cover_thumbs.clone();
+            let scroll_handle = root.local.scroll.clone();
+            let hover_state = root.motion.local_hover;
+            let np_current = root.motion.now_playing_fade.current.clone();
+            let np_previous = root.motion.now_playing_fade.previous.clone();
+            let np_t = root.motion.now_playing_fade.progress();
+            let covers = root.art.thumbs.clone();
             let list = uniform_list(
                 ("local-track-list", playlist_index),
                 row_count,
@@ -587,10 +592,10 @@ pub(crate) fn local_view(root: &mut Root, cx: &mut Context<Root>) -> AnyElement 
                                     let next = if *hovered { Some(index) } else { None };
                                     hover_entity.update(cx, |root, cx| {
                                         let changed = match next {
-                                            Some(_) => root.local_hover.set(next),
+                                            Some(_) => root.motion.local_hover.set(next),
                                             None => {
-                                                root.local_hover.current == Some(index)
-                                                    && root.local_hover.set(None)
+                                                root.motion.local_hover.current == Some(index)
+                                                    && root.motion.local_hover.set(None)
                                             }
                                         };
                                         if changed {

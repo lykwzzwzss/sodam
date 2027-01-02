@@ -61,7 +61,7 @@ pub(crate) fn controls(root: &Root, window: &Window, cx: &mut Context<Root>) -> 
             "windows-minimize",
             WindowControlArea::Min,
             false,
-            root.hovers.get("titlebar-min"),
+            root.motion.hovers.get("titlebar-min"),
             cx,
         ))
         .child(caption_button(
@@ -69,7 +69,7 @@ pub(crate) fn controls(root: &Root, window: &Window, cx: &mut Context<Root>) -> 
             maximize_icon(window.is_maximized()),
             WindowControlArea::Max,
             false,
-            root.hovers.get("titlebar-max"),
+            root.motion.hovers.get("titlebar-max"),
             cx,
         ))
         .child(caption_button(
@@ -77,7 +77,7 @@ pub(crate) fn controls(root: &Root, window: &Window, cx: &mut Context<Root>) -> 
             "windows-close",
             WindowControlArea::Close,
             true,
-            root.hovers.get("titlebar-close"),
+            root.motion.hovers.get("titlebar-close"),
             cx,
         ))
 }

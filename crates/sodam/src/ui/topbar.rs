@@ -20,11 +20,11 @@ pub(crate) fn render(
     cx: &mut Context<Root>,
     own_titlebar: bool,
 ) -> impl IntoElement {
-    let back_fade = root.hovers.get("player-back");
-    let rescan_fade = root.hovers.get("topbar-rescan");
-    let folder_fade = root.hovers.get("topbar-local-folder");
-    let taskbar_fade = root.hovers.get("topbar-taskbar-player");
-    let theme_fade = root.hovers.get("topbar-theme-mode");
+    let back_fade = root.motion.hovers.get("player-back");
+    let rescan_fade = root.motion.hovers.get("topbar-rescan");
+    let folder_fade = root.motion.hovers.get("topbar-local-folder");
+    let taskbar_fade = root.motion.hovers.get("topbar-taskbar-player");
+    let theme_fade = root.motion.hovers.get("topbar-theme-mode");
     let light_mode = root.settings.light_mode;
     let taskbar_on = root.settings.taskbar_player;
     let mut bar = div()
@@ -61,7 +61,7 @@ pub(crate) fn render(
                     .text_color(theme::text_muted())
                     .child(root.tr("正在播放")),
             )
-            .child(titlebar::drag_area(root.titlebar_anchor.clone()));
+            .child(titlebar::drag_area(root.shell.titlebar_anchor.clone()));
         // 译文开关放在顶栏这条独立图层里：自己的磨砂底 + 命中区，
         // 不覆盖整行歌词，也不会被下面的滚动区截走点击。
         if let Some(toggle) = translation_toggle(root, cx) {
@@ -80,9 +80,9 @@ pub(crate) fn render(
     // 左右两个弹性拖拽区把搜索框推到视觉中心；它们与按钮是兄弟节点，
     // 这样按钮/输入框的命中区不会被拖拽区抢走。
     bar = bar
-        .child(titlebar::drag_area(root.titlebar_anchor.clone()))
+        .child(titlebar::drag_area(root.shell.titlebar_anchor.clone()))
         .child(search_box(root, window, cx))
-        .child(titlebar::drag_area(root.titlebar_anchor.clone()));
+        .child(titlebar::drag_area(root.shell.titlebar_anchor.clone()));
 
     if has_library {
         bar = bar.child(round_icon_button(
@@ -154,24 +154,24 @@ fn icon(name: &'static str, size: f32, color: gpui::Rgba) -> impl IntoElement {
 fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl IntoElement {
     use crate::shortcuts::INPUT_CONTEXT;
 
-    let focused = root.search_focus.is_focused(window);
+    let focused = root.shell.search_focus.is_focused(window);
     // 焦点变化只在真正切换时换代次；首帧不播「从强调色淡回普通描边」。
-    if root.search_focus_shown != focused {
-        root.search_focus_shown = focused;
-        root.search_focus_seq = root.search_focus_seq.wrapping_add(1);
+    if root.motion.search_focus_shown != focused {
+        root.motion.search_focus_shown = focused;
+        root.motion.search_focus_seq = root.motion.search_focus_seq.wrapping_add(1);
     }
-    let focus_seq = root.search_focus_seq;
-    let clear_fade = root.hovers.get("topbar-search-clear");
-    let query = root.search_field.text().to_string();
+    let focus_seq = root.motion.search_focus_seq;
+    let clear_fade = root.motion.hovers.get("topbar-search-clear");
+    let query = root.shell.search_field.text().to_string();
     let empty = query.is_empty();
-    let focus = root.search_focus.clone();
+    let focus = root.shell.search_focus.clone();
     let entity = cx.entity();
-    let bounds_slot = root.search_bounds.clone();
+    let bounds_slot = root.shell.search_bounds.clone();
 
     let search = div()
         .id("topbar-search")
         .relative()
-        .track_focus(&root.search_focus)
+        .track_focus(&root.shell.search_focus)
         .key_context(INPUT_CONTEXT)
         .flex()
         .items_center()
@@ -187,7 +187,7 @@ fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|root, _event: &MouseDownEvent, window, cx| {
-                window.focus(&root.search_focus, cx);
+                window.focus(&root.shell.search_focus, cx);
                 cx.notify();
             }),
         )
@@ -279,10 +279,10 @@ fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
                                 duration.as_millis() as crate::ui::text_field::Milliseconds
                             })
                             .unwrap_or(0);
-                        root.search_field.begin_edit();
-                        root.search_field.clear();
-                        root.search_field.end_edit(now);
-                        window.focus(&root.search_focus, cx);
+                        root.shell.search_field.begin_edit();
+                        root.shell.search_field.clear();
+                        root.shell.search_field.end_edit(now);
+                        window.focus(&root.shell.search_focus, cx);
                         cx.notify();
                     }))
                     .child(icon("x", 14.0, theme::text_faint()))
@@ -333,7 +333,7 @@ fn search_box(root: &mut Root, window: &Window, cx: &mut Context<Root>) -> impl 
 /// 它是一颗独立的磨砂胶囊（backdrop blur + 半透明底），不是盖在歌词上的
 /// 整行遮罩；作为顶栏的正常子元素，命中区稳定，不会被歌词滚动区穿透。
 fn translation_toggle(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyElement> {
-    let has_translation = root.lyrics.as_ref().is_some_and(|lyrics| {
+    let has_translation = root.lyrics.data.as_ref().is_some_and(|lyrics| {
         lyrics.lines.iter().any(|line| {
             line.translation
                 .as_deref()
@@ -344,7 +344,7 @@ fn translation_toggle(root: &mut Root, cx: &mut Context<Root>) -> Option<AnyElem
         return None;
     }
     let on = root.settings.lyrics_translation;
-    let fade = root.hovers.get("lyrics-translation");
+    let fade = root.motion.hovers.get("lyrics-translation");
     let accent = theme::accent();
     Some(
         div()

@@ -14,11 +14,11 @@ use super::{Root, SAVE_TEXT};
 impl Root {
     /// 展开队列：换一个动画代次，面板从右侧滑入。
     pub(crate) fn open_queue(&mut self, cx: &mut Context<Self>) {
-        self.queue_anim_seq = self.queue_anim_seq.wrapping_add(1);
-        self.queue_anim_at = Some(std::time::Instant::now());
-        self.queue_closing = false;
-        self.queue_open = true;
-        self.queue_scroll.scroll_to_item(
+        self.motion.queue_anim_seq = self.motion.queue_anim_seq.wrapping_add(1);
+        self.motion.queue_anim_at = Some(std::time::Instant::now());
+        self.playback.queue_closing = false;
+        self.playback.queue_open = true;
+        self.playback.queue_scroll.scroll_to_item(
             crate::ui::player_bar::now_playing_slot(self),
             gpui::ScrollStrategy::Center,
         );
@@ -26,6 +26,7 @@ impl Root {
         // 或预热还没轮到的曲目；已在 `cover_requests` 里的会自动跳过。
         self.sync_queue_cache();
         let paths: Vec<std::path::PathBuf> = self
+            .playback
             .queue_cache
             .1
             .iter()
@@ -44,15 +45,15 @@ impl Root {
     ///
     /// 若关闭途中又打开，代次变化会让旧定时器失效，面板从当前位置重新滑入。
     pub(crate) fn close_queue(&mut self, cx: &mut Context<Self>) {
-        if !self.queue_open && !self.queue_closing {
+        if !self.playback.queue_open && !self.playback.queue_closing {
             return;
         }
-        self.queue_open = false;
-        self.queue_closing = true;
-        self.queue_menu = None;
-        let seq = self.queue_anim_seq.wrapping_add(1);
-        self.queue_anim_seq = seq;
-        self.queue_anim_at = Some(std::time::Instant::now());
+        self.playback.queue_open = false;
+        self.playback.queue_closing = true;
+        self.playback.queue_menu = None;
+        let seq = self.motion.queue_anim_seq.wrapping_add(1);
+        self.motion.queue_anim_seq = seq;
+        self.motion.queue_anim_at = Some(std::time::Instant::now());
         cx.notify();
         cx.spawn(async move |this, cx| {
             // 等滑出动画走完再卸载面板；少等一帧都会在末尾露出一次底色。
@@ -63,10 +64,10 @@ impl Root {
                 )
                 .await;
             let _ = this.update(cx, |root, cx| {
-                if root.queue_anim_seq != seq {
+                if root.motion.queue_anim_seq != seq {
                     return;
                 }
-                root.queue_closing = false;
+                root.playback.queue_closing = false;
                 cx.notify();
             });
         })
@@ -74,7 +75,7 @@ impl Root {
     }
 
     pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
-        if self.queue_open || self.queue_closing {
+        if self.playback.queue_open || self.playback.queue_closing {
             self.close_queue(cx);
         } else {
             self.open_queue(cx);
@@ -90,8 +91,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.close_queue_menu(cx);
-        self.track_menu_seq = self.track_menu_seq.wrapping_add(1);
-        self.track_menu = Some(crate::app::TrackMenu {
+        self.motion.track_menu_seq = self.motion.track_menu_seq.wrapping_add(1);
+        self.playback.track_menu = Some(crate::app::TrackMenu {
             track,
             path,
             position,
@@ -101,7 +102,7 @@ impl Root {
 
     /// 关闭曲目右键菜单。
     pub(crate) fn close_track_menu(&mut self, cx: &mut Context<Self>) {
-        if self.track_menu.take().is_some() {
+        if self.playback.track_menu.take().is_some() {
             cx.notify();
         }
     }
@@ -135,13 +136,13 @@ impl Root {
         // 下面的行同时上移归位（数据已经先删掉，动画不阻塞业务状态）。
         let slot = crate::ui::player_bar::slot_of_track(self, index);
         let track = self.queue.tracks().get(index).cloned();
-        let scroll_top = f32::from(self.queue_scroll.0.borrow().base_handle.offset().y);
+        let scroll_top = f32::from(self.playback.queue_scroll.0.borrow().base_handle.offset().y);
         if self.queue.remove(index).is_some() {
             self.close_queue_menu(cx);
             if let (Some(slot), Some(track)) = (slot, track) {
-                let epoch = self.queue_reflow_seq.wrapping_add(1);
-                self.queue_reflow_seq = epoch;
-                self.queue_removal = Some(crate::app::QueueRemoval {
+                let epoch = self.motion.queue_reflow_seq.wrapping_add(1);
+                self.motion.queue_reflow_seq = epoch;
+                self.motion.queue_removal = Some(crate::app::QueueRemoval {
                     epoch,
                     slot,
                     track,
@@ -155,11 +156,12 @@ impl Root {
                         .await;
                     let _ = this.update(cx, |root, cx| {
                         if root
+                            .motion
                             .queue_removal
                             .as_ref()
                             .is_some_and(|removal| removal.epoch == epoch)
                         {
-                            root.queue_removal = None;
+                            root.motion.queue_removal = None;
                             cx.notify();
                         }
                     });
@@ -183,28 +185,28 @@ impl Root {
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.queue_menu_seq = self.queue_menu_seq.wrapping_add(1);
-        self.queue_menu_closing = false;
-        self.queue_menu = Some(crate::app::QueueMenu { index, position });
+        self.motion.queue_menu_seq = self.motion.queue_menu_seq.wrapping_add(1);
+        self.motion.queue_menu_closing = false;
+        self.playback.queue_menu = Some(crate::app::QueueMenu { index, position });
         cx.notify();
     }
 
     /// 收起队列右键菜单：先播放 90ms 的淡出/回缩，再真正卸载。
     pub(crate) fn close_queue_menu(&mut self, cx: &mut Context<Self>) {
-        if self.queue_menu.is_none() || self.queue_menu_closing {
+        if self.playback.queue_menu.is_none() || self.motion.queue_menu_closing {
             return;
         }
-        self.queue_menu_closing = true;
-        let seq = self.queue_menu_seq;
+        self.motion.queue_menu_closing = true;
+        let seq = self.motion.queue_menu_seq;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(crate::ui::motion::duration::MENU_OUT)
                 .await;
             let _ = this.update(cx, |root, cx| {
-                if root.queue_menu_closing && root.queue_menu_seq == seq {
-                    root.queue_menu = None;
-                    root.queue_menu_closing = false;
+                if root.motion.queue_menu_closing && root.motion.queue_menu_seq == seq {
+                    root.playback.queue_menu = None;
+                    root.motion.queue_menu_closing = false;
                     cx.notify();
                 }
             });
@@ -215,10 +217,10 @@ impl Root {
     /// 队列变化后刷新快照（抽屉渲染只读它，不再每帧 to_vec）。
     pub(crate) fn sync_queue_cache(&mut self) {
         let revision = self.queue.revision();
-        if self.queue_cache.0 != revision {
-            self.queue_cache = (revision, Arc::new(self.queue.tracks().to_vec()));
+        if self.playback.queue_cache.0 != revision {
+            self.playback.queue_cache = (revision, Arc::new(self.queue.tracks().to_vec()));
             // 队列行号与曲目的对应关系变了，旧的悬停行必须重新计算。
-            self.queue_hover.clear();
+            self.motion.queue_hover.clear();
         }
     }
 
@@ -230,11 +232,11 @@ impl Root {
         }
         let target = snapshot.duration_seconds * fraction.clamp(0.0, 1.0) as f64;
         self.engine.seek(target);
-        self.progress_anchor_at = std::time::Instant::now();
-        self.lyrics_last_seek = Some(self.progress_anchor_at);
-        self.lyrics_scroll_stagger = None;
-        self.progress_anchor_seconds = target;
-        self.progress_anchor_track = snapshot.track_id.clone();
+        self.playback.progress_anchor_at = std::time::Instant::now();
+        self.lyrics.last_seek = Some(self.playback.progress_anchor_at);
+        self.lyrics.scroll_stagger = None;
+        self.playback.progress_anchor_seconds = target;
+        self.playback.progress_anchor_track = snapshot.track_id.clone();
         let snapshot = self.engine.snapshot();
         self.persist_checkpoint(&snapshot);
     }
@@ -248,11 +250,11 @@ impl Root {
         let target = at_ms as f64 / 1000.0;
         self.engine
             .seek(target.min(snapshot.duration_seconds.max(0.0)));
-        self.progress_anchor_at = std::time::Instant::now();
-        self.lyrics_last_seek = Some(self.progress_anchor_at);
-        self.lyrics_scroll_stagger = None;
-        self.progress_anchor_seconds = target.min(snapshot.duration_seconds.max(0.0));
-        self.progress_anchor_track = snapshot.track_id.clone();
+        self.playback.progress_anchor_at = std::time::Instant::now();
+        self.lyrics.last_seek = Some(self.playback.progress_anchor_at);
+        self.lyrics.scroll_stagger = None;
+        self.playback.progress_anchor_seconds = target.min(snapshot.duration_seconds.max(0.0));
+        self.playback.progress_anchor_track = snapshot.track_id.clone();
         let snapshot = self.engine.snapshot();
         self.persist_checkpoint(&snapshot);
     }
@@ -281,7 +283,7 @@ impl Root {
     /// 直接存它会让每次退出都少记一小截。
     pub(crate) fn persist_checkpoint(&mut self, snapshot: &sodam_core::PlaybackSnapshot) {
         // 装载中即使 id 相同，快照也可能仍来自上一次播放。
-        if self.checkpoint_load_seq != Some(snapshot.load_seq) {
+        if self.playback.checkpoint_load_seq != Some(snapshot.load_seq) {
             return;
         }
         let Some(track) = self.queue.current() else {
@@ -298,14 +300,14 @@ impl Root {
         let checkpoint = sodam_core::session::PlaybackCheckpoint {
             track_id: track.id.clone(),
             index: self.queue.index(),
-            playback_generation: self.playback_generation,
+            playback_generation: self.playback.playback_generation,
             position_ms: (position.max(0.0) * 1000.0).round() as u64,
             ..Default::default()
         };
-        self.checkpoint_track = checkpoint.track_id.clone();
-        self.checkpoint_playing = snapshot.playing;
-        self.checkpoint_at = std::time::Instant::now();
-        self.session_writer.schedule_checkpoint(checkpoint);
+        self.playback.checkpoint_track = checkpoint.track_id.clone();
+        self.playback.checkpoint_playing = snapshot.playing;
+        self.playback.checkpoint_at = std::time::Instant::now();
+        self.playback.session_writer.schedule_checkpoint(checkpoint);
     }
 
     /// 把整条队列、当前项与浏览中的歌单交给后台单写者（换队、移除、切歌单、退出）。
@@ -313,10 +315,10 @@ impl Root {
     pub(crate) fn persist_session(&mut self) {
         if self.queue.is_empty() {
             // 仅浏览时也保存选中项。曲库暂时离线时保留上次的播放队列。
-            if self.local_library.is_some() && !self.session_pending {
-                let mut session = self.saved_session.clone().unwrap_or_default();
+            if self.local.library.is_some() && !self.playback.session_pending {
+                let mut session = self.playback.saved_session.clone().unwrap_or_default();
                 session.selected_playlist = self.selected_playlist_dir();
-                self.session_writer.schedule_session(session);
+                self.playback.session_writer.schedule_session(session);
             }
             return;
         }
@@ -328,18 +330,19 @@ impl Root {
                 .map(|track| track.id.clone())
                 .collect(),
             state: self.queue.state(),
-            playback_generation: self.playback_generation,
+            playback_generation: self.playback.playback_generation,
             selected_playlist: self.selected_playlist_dir(),
             ..Default::default()
         };
-        self.session_writer.schedule_session(session);
+        self.playback.session_writer.schedule_session(session);
     }
 
     /// 当前浏览歌单的目录；「全部歌单」用空串（目录会随文件夹移动，认不出就回全部歌单）。
     fn selected_playlist_dir(&self) -> String {
-        self.local_library
+        self.local
+            .library
             .as_ref()
-            .and_then(|library| library.playlists.get(self.local_selected))
+            .and_then(|library| library.playlists.get(self.local.selected))
             .filter(|playlist| playlist.kind == sodam_core::local::LocalPlaylistKind::Folder)
             .map(|playlist| playlist.dir.to_string_lossy().to_string())
             .unwrap_or_default()
@@ -365,7 +368,7 @@ impl Root {
             );
         }
         if self.queue.jump(index).is_some() {
-            self.track_swap_dir = 0.0;
+            self.motion.track_swap_dir = 0.0;
             self.start_track(cx);
         }
     }
@@ -379,9 +382,9 @@ impl Root {
             return;
         }
         self.queue.replace(tracks, index);
-        self.track_swap_dir = 0.0;
+        self.motion.track_swap_dir = 0.0;
         // 列表整体换队时清掉旧播放历史，避免抽屉把上一批队列误标成“已播放”。
-        self.played_history.clear();
+        self.playback.played_history.clear();
         self.queue.prepare_shuffle_round();
         self.sync_queue_cache();
         self.start_track(cx);
@@ -389,7 +392,7 @@ impl Root {
 
     /// 播放 / 暂停：引擎没装载当前曲目时先装载，否则只切换播放状态。
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.pending_track.is_some() {
+        if self.playback.pending_track.is_some() {
             return;
         }
         let snapshot = self.engine.snapshot();
@@ -429,22 +432,23 @@ impl Root {
             cx.notify();
             return;
         };
-        self.play_seq = self.play_seq.wrapping_add(1);
-        self.checkpoint_track.clear();
-        self.checkpoint_load_seq = None;
-        if self.resume_at.is_none() {
-            self.playback_generation = self.playback_generation.wrapping_add(1).max(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64,
-            );
+        self.playback.play_seq = self.playback.play_seq.wrapping_add(1);
+        self.playback.checkpoint_track.clear();
+        self.playback.checkpoint_load_seq = None;
+        if self.playback.resume_at.is_none() {
+            self.playback.playback_generation =
+                self.playback.playback_generation.wrapping_add(1).max(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64,
+                );
             self.persist_session();
         }
-        self.pending_track = Some(track.clone());
-        self.pending_engine_load = None;
-        self.progress_preview = None;
-        if self.resume_at.is_none() {
+        self.playback.pending_track = Some(track.clone());
+        self.playback.pending_engine_load = None;
+        self.playback.progress_preview = None;
+        if self.playback.resume_at.is_none() {
             self.set_status("正在准备播放：{}…", std::slice::from_ref(&track.title));
         }
         cx.notify();
@@ -457,8 +461,8 @@ impl Root {
             .map(std::path::PathBuf::from)
         else {
             // 不是本地 id（旧序列化数据、或调用方传错）：不猜怎么播，给出原因。
-            self.pending_track = None;
-            self.resume_at = None;
+            self.playback.pending_track = None;
+            self.playback.resume_at = None;
             let message = self
                 .tr("这条曲目不是本地文件，重新扫描本地音乐库后即可播放")
                 .to_string();
@@ -483,19 +487,19 @@ impl Root {
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let request_seq = self.play_seq;
-        let resume = self.resume_at.take();
+        let request_seq = self.playback.play_seq;
+        let resume = self.playback.resume_at.take();
         let path_for_check = path.clone();
         let work = cx.background_spawn(async move { path_for_check.exists() });
         cx.spawn(async move |this, cx| {
             let exists = work.await;
             let _ = this.update(cx, |root, cx| {
-                if root.play_seq != request_seq {
+                if root.playback.play_seq != request_seq {
                     return;
                 }
                 if !exists {
                     // 文件在扫描之后被移走/删除：给出能行动的原因，不自动跳歌。
-                    root.pending_track = None;
+                    root.playback.pending_track = None;
                     let message = root
                         .tr("这个文件已经不在原来的位置了，请重新扫描后播放")
                         .to_string();
@@ -520,13 +524,15 @@ impl Root {
                 // 新封面就绪前继续显示旧封面（序号过期即丢弃）。
                 root.request_lyrics(&track, path.clone(), cx);
                 root.request_track_artwork(&track, path, cx);
-                root.pending_engine_load = Some(sequence);
-                root.playback_error = None;
-                if root.played_history.last().map(String::as_str) != Some(track.id.as_str()) {
-                    root.played_history.push(track.id.clone());
-                    let overflow = root.played_history.len().saturating_sub(100);
+                root.playback.pending_engine_load = Some(sequence);
+                root.playback.error = None;
+                if root.playback.played_history.last().map(String::as_str)
+                    != Some(track.id.as_str())
+                {
+                    root.playback.played_history.push(track.id.clone());
+                    let overflow = root.playback.played_history.len().saturating_sub(100);
                     if overflow > 0 {
-                        root.played_history.drain(0..overflow);
+                        root.playback.played_history.drain(0..overflow);
                     }
                 }
                 if resume.is_some() {
@@ -553,11 +559,11 @@ impl Root {
                 let snap = root.engine.snapshot();
                 root.observe_progress(&snap);
                 // 加载完成：先清掉 pending，让新曲目的进度能在这一拍保存。
-                if root.pending_engine_load == Some(snap.load_seq) {
-                    root.pending_engine_load = None;
-                    root.pending_track = None;
+                if root.playback.pending_engine_load == Some(snap.load_seq) {
+                    root.playback.pending_engine_load = None;
+                    root.playback.pending_track = None;
                     if snap.error.is_empty() {
-                        root.checkpoint_load_seq = Some(snap.load_seq);
+                        root.playback.checkpoint_load_seq = Some(snap.load_seq);
                     }
                     root.persist_session();
                     cx.notify();
@@ -565,12 +571,12 @@ impl Root {
                 // 播放进度：切歌、暂停/继续时立刻落盘，播放中每 5 秒记一次。
                 // 暂停后不再周期性写盘，避免长时间挂着还反复改文件。
                 let now = std::time::Instant::now();
-                let checkpoint_due = root.checkpoint_load_seq == Some(snap.load_seq)
+                let checkpoint_due = root.playback.checkpoint_load_seq == Some(snap.load_seq)
                     && !snap.track_id.is_empty()
-                    && (root.checkpoint_track != snap.track_id
-                        || snap.playing != root.checkpoint_playing
+                    && (root.playback.checkpoint_track != snap.track_id
+                        || snap.playing != root.playback.checkpoint_playing
                         || (snap.playing
-                            && now.saturating_duration_since(root.checkpoint_at)
+                            && now.saturating_duration_since(root.playback.checkpoint_at)
                                 >= std::time::Duration::from_secs(5)));
                 if checkpoint_due {
                     root.persist_checkpoint(&snap);
@@ -579,12 +585,12 @@ impl Root {
                 if root.player_view_open {
                     root.sync_lyrics_position(cx);
                 }
-                if root.pending_track.is_none()
+                if root.playback.pending_track.is_none()
                     && !snap.error.is_empty()
                     && !snap.track_id.is_empty()
-                    && root.playback_error.as_deref() != Some(snap.error.as_str())
+                    && root.playback.error.as_deref() != Some(snap.error.as_str())
                 {
-                    root.playback_error = Some(snap.error.clone());
+                    root.playback.error = Some(snap.error.clone());
                     let message = root.language.engine_error(&snap.error);
                     root.notify_error_once("playback-engine-failed", message);
                     cx.notify();
@@ -594,12 +600,12 @@ impl Root {
                     root.notify_error_once("preferences-save-failed", message);
                     cx.notify();
                 }
-                if let Some(error) = root.session_writer.take_error() {
+                if let Some(error) = root.playback.session_writer.take_error() {
                     let message = root.failure_text("保存播放会话失败", &error, SAVE_TEXT);
                     root.notify_error_once("session-save-failed", message);
                     cx.notify();
                 }
-                if snap.playing || root.pending_track.is_some() {
+                if snap.playing || root.playback.pending_track.is_some() {
                     cx.notify();
                 }
                 // 播完自动下一首：按序号判断（循环同一首也不会漏切）。
@@ -610,11 +616,11 @@ impl Root {
                 let current = finished_event_is_current(
                     snap.finished_seq,
                     snap.seek_seq,
-                    &mut root.last_finished_seq,
-                    &mut root.last_seek_seq,
+                    &mut root.playback.last_finished_seq,
+                    &mut root.playback.last_seek_seq,
                 );
                 let should_advance = current;
-                if snap.finished && should_advance && root.pending_track.is_none() {
+                if snap.finished && should_advance && root.playback.pending_track.is_none() {
                     root.advance_next(cx);
                 }
             });
@@ -625,8 +631,8 @@ impl Root {
     /// 推进到下一首（用户点下一首或曲目自然播完）。
     fn advance_next(&mut self, cx: &mut Context<Self>) {
         // 切歌时丢掉进度预览，避免「拖到一半换歌」把 seek 用到新歌上。
-        self.progress_preview = None;
-        self.track_swap_dir = 1.0;
+        self.playback.progress_preview = None;
+        self.motion.track_swap_dir = 1.0;
         self.queue.advance();
         self.start_track(cx);
     }
@@ -638,9 +644,9 @@ impl Root {
 
     /// 用户点了上一首。
     pub fn prev_track(&mut self, cx: &mut Context<Self>) {
-        self.progress_preview = None;
+        self.playback.progress_preview = None;
         // 新内容从上方进入，和「下一首」的下方进入形成方向感。
-        self.track_swap_dir = -1.0;
+        self.motion.track_swap_dir = -1.0;
         self.queue.rewind();
         self.start_track(cx);
     }
@@ -654,21 +660,22 @@ impl Root {
         let duration = crate::ui::motion::duration::LYRIC_TRANSLATION_TOGGLE;
         let previous = self.settings.lyrics_translation;
         // 上一次动画还没走完就再次点击：从当前透明度接着走，不跳回端点。
-        let current = if self.lyrics_translation_seq == 0 {
+        let current = if self.lyrics.translation_seq == 0 {
             f32::from(previous as u8)
         } else {
             let elapsed = self
-                .lyrics_translation_at
+                .lyrics
+                .translation_at
                 .map(|at| now.saturating_duration_since(at).as_secs_f32())
                 .unwrap_or(duration.as_secs_f32());
             let t = (elapsed / duration.as_secs_f32()).clamp(0.0, 1.0);
             let target = f32::from(previous as u8);
-            self.lyrics_translation_from + (target - self.lyrics_translation_from) * t
+            self.lyrics.translation_from + (target - self.lyrics.translation_from) * t
         };
         self.settings.lyrics_translation = !previous;
-        self.lyrics_translation_from = current;
-        self.lyrics_translation_seq = self.lyrics_translation_seq.wrapping_add(1);
-        self.lyrics_translation_at = Some(now);
+        self.lyrics.translation_from = current;
+        self.lyrics.translation_seq = self.lyrics.translation_seq.wrapping_add(1);
+        self.lyrics.translation_at = Some(now);
         // 和音量/播放模式走同一个后台单写者：点一下不阻塞在磁盘上。
         self.persist_playback_preferences();
         cx.notify();

@@ -15,9 +15,7 @@ pub enum EqPreset {
     /// 关闭（原始直通）。
     #[default]
     Off,
-    /// 水月雨 Old Fashioned · 温和日常（方案 A）：保留中频人声，适度补足低频与 4.5 kHz 细节。
-    MoondropOldFashionedMild,
-    /// 水月雨 Old Fashioned · Harman 校正（方案 B，基于 oratory1990 实测预设）。
+    /// 水月雨 Old Fashioned · Harman 校正（基于 oratory1990 实测预设）。
     MoondropOldFashionedHarman,
     /// 用户导入的 AutoEQ / Equalizer APO 自定义配置。
     Custom,
@@ -30,7 +28,6 @@ impl<'de> Deserialize<'de> for EqPreset {
     {
         let raw = Option::<String>::deserialize(deserializer)?;
         Ok(match raw.as_deref().map(str::trim) {
-            Some("moondrop_old_fashioned_mild") => Self::MoondropOldFashionedMild,
             Some("moondrop_old_fashioned_harman") => Self::MoondropOldFashionedHarman,
             Some("custom") => Self::Custom,
             _ => Self::Off,
@@ -43,7 +40,6 @@ impl EqPreset {
     pub const fn preamp_db(self) -> f64 {
         match self {
             Self::Off | Self::Custom => 0.0,
-            Self::MoondropOldFashionedMild => -6.0,
             Self::MoondropOldFashionedHarman => -14.5,
         }
     }
@@ -52,7 +48,6 @@ impl EqPreset {
     pub const fn bands(self) -> &'static [EqBand] {
         match self {
             Self::Off | Self::Custom => &[],
-            Self::MoondropOldFashionedMild => &MOONDROP_OLD_FASHIONED_MILD_BANDS,
             Self::MoondropOldFashionedHarman => &MOONDROP_OLD_FASHIONED_HARMAN_BANDS,
         }
     }
@@ -252,36 +247,7 @@ impl EqShared {
     }
 }
 
-/// 方案 A：水月雨 Old Fashioned · 温和日常。
-/// 保留宽松人声底色，针对开放式压耳的低频滚降与 4–5 kHz 凹陷做温和补偿，留足动态余量。
-const MOONDROP_OLD_FASHIONED_MILD_BANDS: [EqBand; 4] = [
-    EqBand {
-        kind: FilterKind::LowShelf,
-        freq_hz: 85.0,
-        gain_db: 4.5,
-        q: 0.71,
-    },
-    EqBand {
-        kind: FilterKind::Peaking,
-        freq_hz: 180.0,
-        gain_db: -1.5,
-        q: 0.80,
-    },
-    EqBand {
-        kind: FilterKind::Peaking,
-        freq_hz: 4500.0,
-        gain_db: 3.5,
-        q: 1.40,
-    },
-    EqBand {
-        kind: FilterKind::HighShelf,
-        freq_hz: 10000.0,
-        gain_db: 1.0,
-        q: 0.71,
-    },
-];
-
-/// 方案 B：水月雨 Old Fashioned · Harman 校正（基于 oratory1990 GRAS 实测 10 段 PEQ）。
+/// 水月雨 Old Fashioned · Harman 校正（基于 oratory1990 GRAS 实测 10 段 PEQ）。
 const MOONDROP_OLD_FASHIONED_HARMAN_BANDS: [EqBand; 10] = [
     EqBand {
         kind: FilterKind::LowShelf,
@@ -452,7 +418,7 @@ impl FilterBank {
     fn from_config(config: &EqConfig, sample_rate: f64, channels: usize) -> Option<Self> {
         let (preamp_db, bands): (f64, &[EqBand]) = match config.preset {
             EqPreset::Off => return None,
-            EqPreset::MoondropOldFashionedMild | EqPreset::MoondropOldFashionedHarman => {
+            EqPreset::MoondropOldFashionedHarman => {
                 (config.preset.preamp_db(), config.preset.bands())
             }
             EqPreset::Custom => {
@@ -619,28 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn mild_preset_boosts_bass_and_4500hz_relative_to_1khz() {
-        let g_40 = measure_gain_db(EqPreset::MoondropOldFashionedMild, 40.0, 48_000);
-        let g_1k = measure_gain_db(EqPreset::MoondropOldFashionedMild, 1_000.0, 48_000);
-        let g_4k5 = measure_gain_db(EqPreset::MoondropOldFashionedMild, 4_500.0, 48_000);
-
-        // 1 kHz 接近 Preamp (-6 dB)
-        assert!((g_1k - (-6.0)).abs() < 0.6, "1kHz gain = {g_1k:.2} dB");
-        // 40 Hz 相对 1 kHz 明显抬升（约 +4.5 dB 低频搁架）
-        assert!(
-            g_40 - g_1k > 3.5 && g_40 - g_1k < 5.5,
-            "40Hz rel = {:.2} dB",
-            g_40 - g_1k
-        );
-        // 4.5 kHz 相对 1 kHz 明显抬升（约 +3.5 dB）
-        assert!(
-            g_4k5 - g_1k > 2.5 && g_4k5 - g_1k < 4.5,
-            "4.5kHz rel = {:.2} dB",
-            g_4k5 - g_1k
-        );
-    }
-
-    #[test]
     fn harman_preset_matches_expected_curve_shape() {
         let g_35 = measure_gain_db(EqPreset::MoondropOldFashionedHarman, 35.0, 48_000);
         let g_1k = measure_gain_db(EqPreset::MoondropOldFashionedHarman, 1_000.0, 48_000);
@@ -659,7 +603,7 @@ mod tests {
     #[test]
     fn stereo_channels_do_not_crosstalk() {
         let config = EqConfig {
-            preset: EqPreset::MoondropOldFashionedMild,
+            preset: EqPreset::MoondropOldFashionedHarman,
             custom: None,
         };
         let mut proc = EqProcessor::new(48_000, 2, &config);
@@ -676,7 +620,6 @@ mod tests {
         let mut proc = EqProcessor::new(48_000, 2, &EqConfig::default());
         let presets = [
             EqPreset::Off,
-            EqPreset::MoondropOldFashionedMild,
             EqPreset::MoondropOldFashionedHarman,
             EqPreset::Off,
         ];
@@ -716,8 +659,8 @@ Filter 4: ON HSC Fc 10000 Hz Gain 1.5 dB Q 0.71
     fn serde_unknown_preset_falls_back_to_off() {
         let parsed: EqPreset = serde_json::from_str("\"unknown_future_preset\"").unwrap();
         assert_eq!(parsed, EqPreset::Off);
-        let mild: EqPreset = serde_json::from_str("\"moondrop_old_fashioned_mild\"").unwrap();
-        assert_eq!(mild, EqPreset::MoondropOldFashionedMild);
+        let removed: EqPreset = serde_json::from_str("\"moondrop_old_fashioned_mild\"").unwrap();
+        assert_eq!(removed, EqPreset::Off);
         let harman: EqPreset = serde_json::from_str("\"moondrop_old_fashioned_harman\"").unwrap();
         assert_eq!(harman, EqPreset::MoondropOldFashionedHarman);
         let custom: EqPreset = serde_json::from_str("\"custom\"").unwrap();

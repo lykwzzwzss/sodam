@@ -226,13 +226,14 @@ fn playlist_row(
 impl Root {
     /// 指针进入/离开某一行：只改这一行的背景目标，选中行保持 13% 白。
     pub(crate) fn set_sidebar_row_hover(&mut self, index: usize, hovered: bool) -> bool {
-        let selected = self.sidebar_selection_visible && self.local_selected == index;
+        let selected = self.motion.sidebar_selection_visible && self.local.selected == index;
         let anim = self.sidebar_row_anim_mut(index, selected);
         anim.set_hovered(hovered, selected, Instant::now())
     }
 
     fn row_hovered(&self, index: usize) -> bool {
-        self.sidebar_rows
+        self.motion
+            .sidebar_rows
             .get(&index)
             .is_some_and(|anim| anim.hovered)
     }
@@ -263,7 +264,7 @@ impl Root {
 
     /// 播放页打开/关闭：选中行淡出/淡入，不保留共享高亮。
     fn set_sidebar_selection_visible(&mut self, visible: bool, now: Instant) {
-        let index = self.sidebar_selection_shown;
+        let index = self.motion.sidebar_selection_shown;
         let hovered = self.row_hovered(index);
         let anim = self.sidebar_row_anim_mut(index, visible);
         if visible {
@@ -282,7 +283,8 @@ impl Root {
     }
 
     fn sidebar_row_anim_mut(&mut self, index: usize, selected: bool) -> &mut SidebarRowAnim {
-        self.sidebar_rows
+        self.motion
+            .sidebar_rows
             .entry(index)
             .or_insert_with(|| SidebarRowAnim::new(selected, false))
     }
@@ -362,23 +364,28 @@ pub fn render(
 ) -> impl IntoElement {
     let logo_side = 30.0;
     let device_side = (logo_side * window.scale_factor()).round().max(1.0) as i32;
-    if root.sidebar_logo.as_ref().map(|(side, _)| *side) != Some(device_side) {
-        root.sidebar_logo = icons::brand_logo(cx, device_side).map(|image| (device_side, image));
+    if root.art.sidebar_logo.as_ref().map(|(side, _)| *side) != Some(device_side) {
+        root.art.sidebar_logo =
+            icons::brand_logo(cx, device_side).map(|image| (device_side, image));
     }
-    let logo = root.sidebar_logo.as_ref().map(|(_, image)| image.clone());
+    let logo = root
+        .art
+        .sidebar_logo
+        .as_ref()
+        .map(|(_, image)| image.clone());
     let logo_extent = px(device_side as f32 / window.scale_factor());
     let now = Instant::now();
     let visible = !root.player_view_open && !root.settings_open;
-    let selection_changed = root.sidebar_selection_shown != root.local_selected;
+    let selection_changed = root.motion.sidebar_selection_shown != root.local.selected;
     if selection_changed {
-        let old = root.sidebar_selection_shown;
-        root.sidebar_selection_shown = root.local_selected;
-        root.sidebar_marker_from = old;
-        root.sidebar_marker_seq = root.sidebar_marker_seq.wrapping_add(1);
-        root.animate_sidebar_selection(old, root.local_selected, now);
+        let old = root.motion.sidebar_selection_shown;
+        root.motion.sidebar_selection_shown = root.local.selected;
+        root.motion.sidebar_marker_from = old;
+        root.motion.sidebar_marker_seq = root.motion.sidebar_marker_seq.wrapping_add(1);
+        root.animate_sidebar_selection(old, root.local.selected, now);
     }
-    if root.sidebar_selection_visible != visible {
-        root.sidebar_selection_visible = visible;
+    if root.motion.sidebar_selection_visible != visible {
+        root.motion.sidebar_selection_visible = visible;
         if !selection_changed || !visible {
             root.set_sidebar_selection_visible(visible, now);
         }
@@ -386,14 +393,16 @@ pub fn render(
         root.set_sidebar_selection_visible(false, now);
     }
     let local_selected = visible;
-    let nav_fade = root.hovers.get("nav-local");
+    let nav_fade = root.motion.hovers.get("nav-local");
     let playlist_count = root
-        .local_library
+        .local
+        .library
         .as_ref()
         .map(|library| library.playlists.len())
         .unwrap_or(0);
     let playlists: Vec<(usize, String, usize, bool, Option<std::path::PathBuf>)> = root
-        .local_library
+        .local
+        .library
         .as_ref()
         .map(|library| {
             library
@@ -415,7 +424,7 @@ pub fn render(
     let playlists: Vec<AnyElement> = playlists
         .into_iter()
         .map(|(index, name, tracks, is_all, cover)| {
-            let selected = local_selected && root.local_selected == index;
+            let selected = local_selected && root.local.selected == index;
             let anim = root.sidebar_row_anim_mut(index, selected);
             anim.bg.settle(now);
             anim.text.settle(now);
@@ -424,13 +433,14 @@ pub fn render(
         })
         .collect();
     let marker_from = root
+        .motion
         .sidebar_marker_from
         .min(playlist_count.saturating_sub(1));
     let selection_marker = (local_selected && playlist_count > 0).then(|| {
         sidebar_marker(
             marker_from,
-            root.local_selected.min(playlist_count - 1),
-            root.sidebar_marker_seq,
+            root.local.selected.min(playlist_count - 1),
+            root.motion.sidebar_marker_seq,
         )
     });
     let brand = div()
@@ -498,7 +508,7 @@ pub fn render(
             crate::app_scroll::scroll_area(
                 "local-playlists-scroll",
                 cx,
-                root.sidebar_scroll.clone(),
+                root.shell.sidebar_scroll.clone(),
             )
             .relative()
             .flex()
@@ -519,7 +529,7 @@ pub fn render(
                 .border_color(theme::border())
                 .child({
                     let settings_selected = root.settings_open && !root.player_view_open;
-                    let settings_fade = root.hovers.get("nav-settings");
+                    let settings_fade = root.motion.hovers.get("nav-settings");
                     div()
                         .id("nav-settings")
                         .relative()
